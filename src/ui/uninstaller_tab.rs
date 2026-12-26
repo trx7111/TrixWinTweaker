@@ -82,6 +82,7 @@ pub struct TracesModalState {
     pub checked_trace_ids: HashSet<String>,
     pub search_query: String,
     pub defer_on_skip_app: Option<InstalledApp>,
+    pub advance_queue_on_close: bool,
 }
 
 impl TracesModalState {
@@ -101,6 +102,7 @@ impl TracesModalState {
             checked_trace_ids: HashSet::new(),
             search_query: String::new(),
             defer_on_skip_app: None,
+            advance_queue_on_close: false,
         }
     }
 
@@ -3537,17 +3539,27 @@ pub fn render_traces_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Them
 
     if is_open && !close_clicked {
         app.traces_modal = Some(state);
-    } else if let (Some(defer_app), Some(rep)) = (state.defer_on_skip_app, state.report) {
-        let _ = save_deferred_leftover(&defer_app, &rep);
-        app.push_toast(
-            true,
-            tr(
-                lang,
-                "Программа оставлена в списке со значком следов — хвосты можно подчистить позже.",
-                "App kept in the list with a traces badge — you can clean leftovers later.",
-            )
-            .to_string(),
-        );
-        app.start_load_apps(ctx);
+    } else {
+        let mut deferred_saved = false;
+        if let (Some(defer_app), Some(rep)) = (state.defer_on_skip_app, state.report) {
+            let _ = save_deferred_leftover(&defer_app, &rep);
+            app.uninstall_queue_removed_any = true;
+            deferred_saved = true;
+            app.push_toast(
+                true,
+                tr(
+                    lang,
+                    "Программа оставлена в списке со значком следов — хвосты можно подчистить позже.",
+                    "App kept in the list with a traces badge — you can clean leftovers later.",
+                )
+                .to_string(),
+            );
+        }
+        if state.advance_queue_on_close && app.uninstall_queue_total > 0 {
+            app.uninstall_queue_done += 1;
+            app.process_next_in_uninstall_queue(ctx);
+        } else if deferred_saved {
+            app.start_load_apps(ctx);
+        }
     }
 }

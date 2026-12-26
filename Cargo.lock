@@ -3025,7 +3025,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "trix_win_tweaker"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "eframe",
  "serde",

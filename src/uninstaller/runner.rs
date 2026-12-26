@@ -302,6 +302,27 @@ pub fn run_command_in_job_object(_cmd_line: &str, _work_dir: Option<&Path>) -> R
     Err("Доступно только в Windows".to_string())
 }
 
+/// Runs an uninstaller command inside a Job Object, retrying up to 8 times on MSI busy (code 1618)
+/// and giving Windows a brief settling pause before scanning leftover traces or launching the next app.
+pub fn run_uninstall_command_reliable(cmd_line: &str, work_dir: Option<&Path>) -> Result<u32, String> {
+    const ERROR_INSTALL_ALREADY_RUNNING: u32 = 1618;
+    const MAX_ATTEMPTS: usize = 8;
+
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let code = run_command_in_job_object(cmd_line, work_dir)?;
+        if code == ERROR_INSTALL_ALREADY_RUNNING && attempt < MAX_ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            continue;
+        }
+        if !is_cancel_exit_code(code) {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+        }
+        return Ok(code);
+    }
+}
+
 pub fn is_cancel_exit_code(exit_code: u32) -> bool {
     exit_code == 1602 || exit_code == 1223
 }

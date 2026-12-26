@@ -1,7 +1,8 @@
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 
-use crate::config::{config_path, UI_SCALE_PRESETS};
+use crate::config::UI_SCALE_PRESETS;
 use crate::i18n::{tr, Language};
+use crate::storage::{storage_backend, StorageBackend};
 use crate::theme::{font_regular, font_semibold, ThemeId, ThemePalette};
 use crate::ui::TrixApp;
 
@@ -257,20 +258,22 @@ pub fn render(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePalette) {
                     .color(palette.text_primary),
             );
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(tr(
+            let port_desc = match storage_backend() {
+                StorageBackend::EmbeddedExeStream => tr(
                     app.config.language,
-                    "Программа работает из одного .exe без установщика. Файл config.json создаётся только при смене настроек:",
-                    "Runs from a single .exe with no installer. config.json is created only if you change settings:",
-                ))
-                .font(font_regular(11.5))
-                .color(palette.text_secondary),
-            );
-            ui.add_space(4.0);
+                    "100% портативный режим: один .exe без config.json и без записей в реестре. Настройки, бэкап реестра и отложенные следы хранятся прямо внутри самого .exe (встроенный поток NTFS). Удалите .exe — на ПК не останется ни одного следа.",
+                    "100% portable mode: single .exe with no config.json and no registry keys. Settings, registry backup, and deferred traces are stored directly inside the .exe itself (NTFS stream). Delete the .exe and zero traces remain.",
+                ),
+                StorageBackend::MemoryOnly => tr(
+                    app.config.language,
+                    "100% без следов (режим памяти): этот диск (FAT32/exFAT или только чтение) не поддерживает встроенные потоки NTFS, поэтому настройки и бэкап хранятся в оперативной памяти до закрытия. Файлы и ключи реестра не создаются.",
+                    "100% zero-trace (RAM mode): this drive (FAT32/exFAT or read-only) does not support NTFS streams, so settings and backup stay in memory until exit. Zero files or registry keys are created.",
+                ),
+            };
             ui.label(
-                RichText::new(config_path().to_string_lossy().into_owned())
-                    .font(font_regular(11.0))
-                    .color(palette.text_muted),
+                RichText::new(port_desc)
+                    .font(font_regular(11.5))
+                    .color(palette.text_secondary),
             );
                 });
         });

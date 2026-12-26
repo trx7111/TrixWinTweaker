@@ -2,6 +2,7 @@
 
 mod config;
 mod i18n;
+mod storage;
 mod theme;
 mod tweaks;
 mod ui;

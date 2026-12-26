@@ -3,7 +3,7 @@ pub mod icons;
 pub mod settings_modal;
 pub mod uninstaller_tab;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -29,7 +29,7 @@ use crate::tweaks::{
 use crate::ui::uninstaller_tab::{AppSortCol, AppViewMode, TracesModalState};
 use crate::uninstaller::{
     build_uninstall_command, detect_uninstall_cancelled, execute_trace_cleanup,
-    extract_app_icon_rgba, remove_deferred_leftover, run_command_in_job_object,
+    extract_app_icon_rgba, remove_deferred_leftover, run_uninstall_command_reliable,
     save_deferred_leftover, scan_app_traces, scan_installed_apps, AppTracesReport, InstalledApp,
     TraceCleanupReport, TraceItem,
 };
@@ -294,6 +294,7 @@ pub struct DangerPrompt {
 pub struct PostUninstallTracesPrompt {
     pub app: InstalledApp,
     pub report: AppTracesReport,
+    pub queue_step: Option<(usize, usize)>,
 }
 
 pub struct TrixApp {
@@ -352,6 +353,11 @@ pub struct TrixApp {
     pub pending_uninstall_confirm: Option<Vec<InstalledApp>>,
     pub pending_post_uninstall_traces: Option<PostUninstallTracesPrompt>,
     pub cleanup_target_app_id: Option<String>,
+    pub uninstall_queue: VecDeque<InstalledApp>,
+    pub uninstall_queue_total: usize,
+    pub uninstall_queue_done: usize,
+    pub uninstall_queue_removed_any: bool,
+    pub pending_quick_prompt_app_id: Option<String>,
     pub uninstaller_search: String,
     pub selected_app_id: Option<String>,
     pub app_sort_col: AppSortCol,
@@ -444,6 +450,11 @@ impl TrixApp {
             pending_uninstall_confirm: None,
             pending_post_uninstall_traces: None,
             cleanup_target_app_id: None,
+            uninstall_queue: VecDeque::new(),
+            uninstall_queue_total: 0,
+            uninstall_queue_done: 0,
+            uninstall_queue_removed_any: false,
+            pending_quick_prompt_app_id: None,
             uninstaller_search: String::new(),
             selected_app_id: None,
             app_sort_col: AppSortCol::Name,
@@ -965,29 +976,7 @@ impl TrixApp {
     }
 
     pub fn request_leftover_cleanup_prompt(&mut self, app: InstalledApp, ctx: &egui::Context) {
-        let lang = self.config.language;
-        if let Some(cached) = self.app_traces_cache.get(&app.id).cloned() {
-            if !cached.items.is_empty() {
-                self.pending_post_uninstall_traces = Some(PostUninstallTracesPrompt {
-                    app,
-                    report: cached,
-                });
-            } else {
-                remove_deferred_leftover(&app.id);
-                self.push_toast(
-                    true,
-                    tr(
-                        lang,
-                        "Следов больше не найдено — запись удалена из списка.",
-                        "No leftover traces remain — entry removed from the list.",
-                    )
-                    .to_string(),
-                );
-                self.start_load_apps(ctx);
-            }
-            return;
-        }
-        self.request_app_traces_inner(&app.id, false, true, true, ctx);
+        self.start_uninstall_apps(vec![app], ctx);
     }
 
     fn request_app_traces_inner(
@@ -1041,171 +1030,189 @@ impl TrixApp {
         if self.is_applying || targets.is_empty() {
             return;
         }
+        self.uninstall_queue = VecDeque::from(targets);
+        self.uninstall_queue_total = self.uninstall_queue.len();
+        self.uninstall_queue_done = 0;
+        self.uninstall_queue_removed_any = false;
+        self.process_next_in_uninstall_queue(ctx);
+    }
+
+    pub fn process_next_in_uninstall_queue(&mut self, ctx: &egui::Context) {
         let lang = self.config.language;
-        if targets.len() == 1 && targets[0].is_leftover_only {
-            self.request_leftover_cleanup_prompt(targets[0].clone(), ctx);
-            return;
-        }
-        if self.uninstall_force_mode {
-            // Force mode: skip native uninstaller, immediately scan traces of the first app as cleanup plan
-            let first = targets[0].clone();
-            self.request_app_traces(&first.id, true, true, ctx);
-            if targets.len() > 1 {
-                self.push_toast(
-                    true,
-                    tr(
-                        lang,
-                        "В принудительном режиме сначала проверьте и удалите следы первой программы.",
-                        "In Force mode, review and clean the first app's traces first.",
-                    )
-                    .to_string(),
-                );
-            }
-            return;
-        }
+        while let Some(app) = self.uninstall_queue.pop_front() {
+            self.selected_apps_for_removal.remove(&app.id);
+            let step_num = self.uninstall_queue_done + 1;
+            let total = self.uninstall_queue_total.max(1);
+            let queue_step = (total > 1).then_some((step_num, total));
 
-        self.is_applying = true;
-        self.status_toast = None;
-        let total = targets.len();
-        let first_name = targets[0].name.clone();
-        self.apply_progress = Some(ApplyProgress {
-            current_step: 1,
-            completed: 0,
-            total,
-            current_label: first_name,
-            freed_so_far: 0,
-        });
-        ctx.request_repaint();
+            // Case 1: Leftover-only entry (handled cleanly in ALL modes: Standard, Fast, No-traces, Force)
+            if app.is_leftover_only {
+                if let Some(cached) = self.app_traces_cache.get(&app.id).cloned() {
+                    if !cached.items.is_empty() {
+                        self.pending_post_uninstall_traces = Some(PostUninstallTracesPrompt {
+                            app,
+                            report: cached,
+                            queue_step,
+                        });
+                        return;
+                    }
+                    remove_deferred_leftover(&app.id);
+                    self.uninstall_queue_removed_any = true;
+                    self.uninstall_queue_done += 1;
+                    self.push_toast(
+                        true,
+                        match lang {
+                            Language::Ru => format!("Следы «{}» уже отсутствуют.", app.name),
+                            Language::En => format!("No leftover traces remain for '{}'.", app.name),
+                        },
+                    );
+                    continue;
+                }
 
-        let fast_silent = self.uninstall_fast_silent;
-        let skip_traces = self.uninstall_skip_traces;
-        let all_apps = self.installed_apps.clone();
-        let tx = self.tx.clone();
-        let ctx_bg = ctx.clone();
-
-        thread::spawn(move || {
-            let mut removed_ids = Vec::new();
-            let mut errors = Vec::new();
-            let mut cancelled_names = Vec::new();
-            let mut traces_to_review: Option<AppTracesReport> = None;
-            let mut uninstalled_app: Option<InstalledApp> = None;
-
-            for (idx, app) in targets.iter().enumerate() {
-                let _ = tx.send(WorkerEvent::ApplyProgress(ApplyProgress {
-                    current_step: idx + 1,
-                    completed: idx,
+                self.pending_quick_prompt_app_id = Some(app.id.clone());
+                self.is_applying = true;
+                self.status_toast = None;
+                self.apply_progress = Some(ApplyProgress {
+                    current_step: step_num,
+                    completed: step_num - 1,
                     total,
-                    current_label: app.name.clone(),
+                    current_label: match lang {
+                        Language::Ru => format!("Сканирование следов: {}", app.name),
+                        Language::En => format!("Scanning traces: {}", app.name),
+                    },
                     freed_so_far: 0,
-                }));
-                ctx_bg.request_repaint();
+                });
+                ctx.request_repaint();
+                self.request_app_traces_inner(&app.id, false, true, true, ctx);
+                return;
+            }
 
-                // Pre-capture traces snapshot ONLY if single app and traces enabled
-                let pre_traces = if !skip_traces && total == 1 {
-                    Some(scan_app_traces(app, &all_apps))
-                } else {
-                    None
-                };
+            // Case 2: Force mode on a normal installed app
+            if self.uninstall_force_mode {
+                self.request_app_traces_inner(&app.id, true, true, false, ctx);
+                if let Some(ref mut m) = self.traces_modal {
+                    m.advance_queue_on_close = true;
+                }
+                return;
+            }
 
-                let Some(cmd) = build_uninstall_command(app, fast_silent) else {
-                    if app.is_leftover_only {
-                        let live = scan_app_traces(app, &all_apps);
-                        if !live.items.is_empty() && total == 1 {
+            // Case 3: Standard mode (one app per worker call, strictly sequential!)
+            self.is_applying = true;
+            self.status_toast = None;
+            self.apply_progress = Some(ApplyProgress {
+                current_step: step_num,
+                completed: step_num - 1,
+                total,
+                current_label: app.name.clone(),
+                freed_so_far: 0,
+            });
+            ctx.request_repaint();
+
+            let fast_silent = self.uninstall_fast_silent;
+            let skip_traces = self.uninstall_skip_traces;
+            let all_apps = self.installed_apps.clone();
+            let tx = self.tx.clone();
+            let ctx_bg = ctx.clone();
+
+            thread::spawn(move || {
+                let mut removed_ids = Vec::new();
+                let mut traces_to_review: Option<AppTracesReport> = None;
+                let mut uninstalled_app: Option<InstalledApp> = None;
+
+                let (summary_ok, summary_msg) = match build_uninstall_command(&app, fast_silent) {
+                    None => {
+                        let live = scan_app_traces(&app, &all_apps);
+                        if !live.items.is_empty() {
                             traces_to_review = Some(live);
                             uninstalled_app = Some(app.clone());
-                        }
-                        continue;
-                    }
-                    errors.push(format!("{}: команда удаления не найдена", app.name));
-                    continue;
-                };
-                match run_command_in_job_object(&cmd, app.install_location.as_deref()) {
-                    Ok(exit_code) => {
-                        if detect_uninstall_cancelled(app, exit_code) {
-                            cancelled_names.push(app.name.clone());
+                            (
+                                true,
+                                tr(
+                                    lang,
+                                    "Найдены оставшиеся следы программы.",
+                                    "Remaining application traces found.",
+                                )
+                                .to_string(),
+                            )
                         } else {
-                            removed_ids.push(app.id.clone());
-                            if let Some(pre) = pre_traces {
-                                // Re-scan live remaining traces after native uninstaller exited
-                                let live = scan_app_traces(app, &all_apps);
-                                // Keep live remaining traces; fall back to empty check if clean
-                                let _ = pre;
-                                if !live.items.is_empty() {
-                                    traces_to_review = Some(live);
-                                    uninstalled_app = Some(app.clone());
+                            (
+                                false,
+                                format!("{}: команда удаления не найдена", app.name),
+                            )
+                        }
+                    }
+                    Some(cmd) => match run_uninstall_command_reliable(&cmd, app.install_location.as_deref()) {
+                        Ok(exit_code) => {
+                            if detect_uninstall_cancelled(&app, exit_code) {
+                                (
+                                    false,
+                                    match lang {
+                                        Language::Ru => format!(
+                                            "Удаление отменено (чистка следов не запускалась): {}",
+                                            app.name
+                                        ),
+                                        Language::En => format!(
+                                            "Uninstall cancelled (trace cleanup skipped): {}",
+                                            app.name
+                                        ),
+                                    },
+                                )
+                            } else {
+                                removed_ids.push(app.id.clone());
+                                if !skip_traces {
+                                    let live = scan_app_traces(&app, &all_apps);
+                                    if !live.items.is_empty() {
+                                        traces_to_review = Some(live);
+                                        uninstalled_app = Some(app.clone());
+                                    }
                                 }
+                                (
+                                    true,
+                                    match lang {
+                                        Language::Ru => format!("Удалено: {} ({step_num}/{total}).", app.name),
+                                        Language::En => format!("Uninstalled: {} ({step_num}/{total}).", app.name),
+                                    },
+                                )
                             }
                         }
-                    }
-                    Err(err) => {
-                        errors.push(format!("{}: {err}", app.name));
-                    }
-                }
-            }
-
-            let _ = tx.send(WorkerEvent::ApplyProgress(ApplyProgress {
-                current_step: total,
-                completed: total,
-                total,
-                current_label: tr(lang, "Готово", "Done").to_string(),
-                freed_so_far: 0,
-            }));
-
-            let (summary_ok, summary_msg) = if !errors.is_empty() {
-                (
-                    false,
-                    format!(
-                        "{}: {}",
-                        tr(lang, "Ошибка удаления", "Uninstall error"),
-                        errors.join(" | ")
-                    ),
-                )
-            } else if !cancelled_names.is_empty() && removed_ids.is_empty() {
-                (
-                    false,
-                    match lang {
-                        Language::Ru => format!(
-                            "Удаление отменено (чистка следов не запускалась): {}",
-                            cancelled_names.join(", ")
-                        ),
-                        Language::En => format!(
-                            "Uninstall cancelled (trace cleanup skipped): {}",
-                            cancelled_names.join(", ")
+                        Err(err) => (
+                            false,
+                            format!(
+                                "{}: {} — {err}",
+                                tr(lang, "Ошибка удаления", "Uninstall error"),
+                                app.name
+                            ),
                         ),
                     },
-                )
-            } else if removed_ids.is_empty() && traces_to_review.is_some() {
-                (
-                    true,
-                    tr(
-                        lang,
-                        "Найдены оставшиеся следы программы.",
-                        "Remaining application traces found.",
-                    )
-                    .to_string(),
-                )
-            } else {
-                (
-                    true,
-                    match lang {
-                        Language::Ru => format!(
-                            "Удалено программ: {}.",
-                            removed_ids.len()
-                        ),
-                        Language::En => format!("Uninstalled apps: {}.", removed_ids.len()),
-                    },
-                )
-            };
+                };
 
-            let _ = tx.send(WorkerEvent::UninstallFinished {
-                removed_ids,
-                traces_to_review,
-                uninstalled_app,
-                summary_ok,
-                summary_msg,
+                let _ = tx.send(WorkerEvent::ApplyProgress(ApplyProgress {
+                    current_step: step_num,
+                    completed: step_num,
+                    total,
+                    current_label: tr(lang, "Готово", "Done").to_string(),
+                    freed_so_far: 0,
+                }));
+
+                let _ = tx.send(WorkerEvent::UninstallFinished {
+                    removed_ids,
+                    traces_to_review,
+                    uninstalled_app,
+                    summary_ok,
+                    summary_msg,
+                });
+                ctx_bg.request_repaint();
             });
-            ctx_bg.request_repaint();
-        });
+            return;
+        }
+
+        // Queue fully drained!
+        self.uninstall_queue_total = 0;
+        self.uninstall_queue_done = 0;
+        if self.uninstall_queue_removed_any {
+            self.uninstall_queue_removed_any = false;
+            self.start_load_apps(ctx);
+        }
     }
 
     pub fn start_trace_cleanup(
@@ -1503,18 +1510,29 @@ impl TrixApp {
                     open_as_quick_prompt,
                 } => {
                     self.traces_loading_ids.remove(&app_id);
-                    if open_as_quick_prompt {
+                    let wants_quick = open_as_quick_prompt
+                        || self.pending_quick_prompt_app_id.as_deref() == Some(app_id.as_str());
+                    if wants_quick {
+                        self.pending_quick_prompt_app_id = None;
+                        self.is_applying = false;
+                        self.apply_progress = None;
                         if let Some(target_app) =
                             self.installed_apps.iter().find(|a| a.id == app_id).cloned()
                         {
                             if !report.items.is_empty() {
+                                let queue_step = (self.uninstall_queue_total > 1).then_some((
+                                    self.uninstall_queue_done + 1,
+                                    self.uninstall_queue_total,
+                                ));
                                 self.pending_post_uninstall_traces =
                                     Some(PostUninstallTracesPrompt {
                                         app: target_app,
                                         report: report.clone(),
+                                        queue_step,
                                     });
                             } else {
                                 remove_deferred_leftover(&target_app.id);
+                                self.uninstall_queue_removed_any = true;
                                 self.push_toast(
                                     true,
                                     tr(
@@ -1524,8 +1542,12 @@ impl TrixApp {
                                     )
                                     .to_string(),
                                 );
-                                self.start_load_apps(ctx);
+                                self.uninstall_queue_done += 1;
+                                self.process_next_in_uninstall_queue(ctx);
                             }
+                        } else {
+                            self.uninstall_queue_done += 1;
+                            self.process_next_in_uninstall_queue(ctx);
                         }
                     } else if let Some(ref mut modal) = self.traces_modal {
                         if modal.app_id == app_id && modal.loading {
@@ -1545,19 +1567,27 @@ impl TrixApp {
                     self.is_applying = false;
                     self.apply_progress = None;
                     self.pending_exit_modal = false;
+                    if !removed_ids.is_empty() {
+                        self.uninstall_queue_removed_any = true;
+                    }
                     for id in &removed_ids {
                         self.selected_apps_for_removal.remove(id);
                         self.app_traces_cache.remove(id);
                     }
                     self.push_toast(summary_ok, summary_msg);
-                    if !removed_ids.is_empty() {
-                        self.start_load_apps(ctx);
-                    }
                     if let (Some(rep), Some(u_app)) = (traces_to_review, uninstalled_app) {
+                        let queue_step = (self.uninstall_queue_total > 1).then_some((
+                            self.uninstall_queue_done + 1,
+                            self.uninstall_queue_total,
+                        ));
                         self.pending_post_uninstall_traces = Some(PostUninstallTracesPrompt {
                             app: u_app,
                             report: rep,
+                            queue_step,
                         });
+                    } else {
+                        self.uninstall_queue_done += 1;
+                        self.process_next_in_uninstall_queue(ctx);
                     }
                 }
                 WorkerEvent::TraceCleanupFinished { report } => {
@@ -1607,7 +1637,13 @@ impl TrixApp {
                     }
                     self.push_toast(true, msg);
                     self.app_traces_cache.clear();
-                    self.start_load_apps(ctx);
+                    if self.uninstall_queue_total > 0 {
+                        self.uninstall_queue_removed_any = true;
+                        self.uninstall_queue_done += 1;
+                        self.process_next_in_uninstall_queue(ctx);
+                    } else {
+                        self.start_load_apps(ctx);
+                    }
                 }
             }
         }
@@ -1798,7 +1834,7 @@ impl TrixApp {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                RichText::new("v0.13.0")
+                                RichText::new("v0.13.1")
                                     .font(font_regular(11.0))
                                     .color(palette.text_muted),
                             );
@@ -2024,8 +2060,8 @@ impl TrixApp {
                                     .cloned()
                                     .collect();
                                 if !chosen.is_empty() {
-                                    if chosen.len() == 1 && chosen[0].is_leftover_only {
-                                        self.request_leftover_cleanup_prompt(chosen[0].clone(), ctx);
+                                    if chosen.iter().all(|a| a.is_leftover_only) {
+                                        self.start_uninstall_apps(chosen, ctx);
                                     } else {
                                         self.pending_uninstall_confirm = Some(chosen);
                                     }
@@ -3430,6 +3466,18 @@ impl TrixApp {
                         .font(font_regular(11.5))
                         .color(palette.text_muted),
                 );
+                if targets.len() > 1 {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "Программы удаляются строго по очереди (включая пункты с меткой «Следы»).",
+                            "Apps are processed strictly sequentially (including entries marked 'Traces').",
+                        ))
+                        .font(font_regular(11.2))
+                        .color(palette.text_secondary),
+                    );
+                }
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -3491,7 +3539,13 @@ impl TrixApp {
         let mut action_inspect = false;
         let mut action_defer = false;
 
-        egui::Window::new(tr(lang, "Удалить следы?", "Remove leftover traces?"))
+        let win_title = match (prompt.queue_step, lang) {
+            (Some((cur, tot)), Language::Ru) => format!("Удалить следы? ({cur} из {tot})"),
+            (Some((cur, tot)), Language::En) => format!("Remove leftover traces? ({cur} of {tot})"),
+            (None, Language::Ru) => "Удалить следы?".to_string(),
+            (None, Language::En) => "Remove leftover traces?".to_string(),
+        };
+        egui::Window::new(win_title)
             .id(egui::Id::new("post_uninstall_traces_prompt"))
             .collapsible(false)
             .resizable(false)
@@ -3618,6 +3672,7 @@ impl TrixApp {
             let all_ids: HashSet<String> =
                 prompt.report.items.iter().map(|it| it.id.clone()).collect();
             self.cleanup_target_app_id = Some(prompt.app.id.clone());
+            self.uninstall_queue_removed_any = true;
             self.start_trace_cleanup(prompt.report.items, all_ids, ctx);
         } else if action_inspect {
             let mut modal = TracesModalState::new_loading(
@@ -3626,10 +3681,12 @@ impl TrixApp {
                 true,
             );
             modal.defer_on_skip_app = Some(prompt.app);
+            modal.advance_queue_on_close = self.uninstall_queue_total > 0;
             modal.attach_report_all_checked(prompt.report);
             self.traces_modal = Some(modal);
         } else if action_defer {
             let _ = save_deferred_leftover(&prompt.app, &prompt.report);
+            self.uninstall_queue_removed_any = true;
             self.push_toast(
                 true,
                 tr(
@@ -3639,7 +3696,12 @@ impl TrixApp {
                 )
                 .to_string(),
             );
-            self.start_load_apps(ctx);
+            if self.uninstall_queue_total > 0 {
+                self.uninstall_queue_done += 1;
+                self.process_next_in_uninstall_queue(ctx);
+            } else {
+                self.start_load_apps(ctx);
+            }
         } else {
             self.pending_post_uninstall_traces = Some(prompt);
         }

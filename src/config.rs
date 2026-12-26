@@ -1,6 +1,3 @@
-use std::fs;
-use std::path::PathBuf;
-
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::Language;
@@ -34,33 +31,13 @@ impl Default for AppConfig {
     }
 }
 
-pub fn config_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|dir| dir.join("config.json")))
-        .unwrap_or_else(|| PathBuf::from("config.json"))
-}
-
 impl AppConfig {
     pub fn load() -> Self {
-        let path = config_path();
-        let Ok(content) = fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        let mut cfg: Self = serde_json::from_str(&content).unwrap_or_default();
-        if !cfg.ui_scale.is_finite() {
-            cfg.ui_scale = default_ui_scale();
-        }
-        cfg.ui_scale = cfg.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
-        cfg
+        crate::storage::load_config()
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = config_path();
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-        fs::write(&path, json)
-            .map_err(|e| format!("Failed to save {}: {e}", path.display()))
+        crate::storage::save_config(self)
     }
 }
 

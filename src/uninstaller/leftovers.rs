@@ -16,16 +16,11 @@ use crate::uninstaller::traces::{
 
 #[cfg(target_os = "windows")]
 use winreg::enums::{
-    HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
-    KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY,
+    KEY_WOW64_64KEY,
 };
 #[cfg(target_os = "windows")]
 use winreg::RegKey;
-
-#[cfg(target_os = "windows")]
-const DEFERRED_REG_SUBKEY: &str = r"Software\TrixWinTweaker\DeferredLeftovers";
-#[cfg(target_os = "windows")]
-const DEFERRED_REG_VALUE: &str = "Items";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeferredRegRef {
@@ -51,47 +46,12 @@ pub struct DeferredLeftover {
     pub tracked_reg_targets: Vec<DeferredRegRef>,
 }
 
-#[cfg(target_os = "windows")]
 fn load_raw_deferred() -> Vec<DeferredLeftover> {
-    let Ok(key) =
-        RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(DEFERRED_REG_SUBKEY, KEY_READ)
-    else {
-        return Vec::new();
-    };
-    let Ok(raw) = key.get_value::<String, _>(DEFERRED_REG_VALUE) else {
-        return Vec::new();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
+    crate::storage::load_deferred_leftovers()
 }
 
-#[cfg(not(target_os = "windows"))]
-fn load_raw_deferred() -> Vec<DeferredLeftover> {
-    Vec::new()
-}
-
-#[cfg(target_os = "windows")]
 fn write_raw_deferred(items: &[DeferredLeftover]) -> Result<(), String> {
-    if items.is_empty() {
-        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey_with_flags(DEFERRED_REG_SUBKEY, KEY_SET_VALUE)
-        {
-            let _ = key.delete_value(DEFERRED_REG_VALUE);
-        }
-        return Ok(());
-    }
-    let json = serde_json::to_string(items)
-        .map_err(|e| format!("Не удалось сериализовать список следов: {e}"))?;
-    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
-        .create_subkey(DEFERRED_REG_SUBKEY)
-        .map_err(|e| format!("Не удалось открыть ключ реестра для следов: {e}"))?;
-    key.set_value(DEFERRED_REG_VALUE, &json)
-        .map_err(|e| format!("Не удалось сохранить отложенные следы: {e}"))?;
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn write_raw_deferred(_items: &[DeferredLeftover]) -> Result<(), String> {
-    Ok(())
+    crate::storage::save_deferred_leftovers(items.to_vec())
 }
 
 #[cfg(target_os = "windows")]
@@ -118,7 +78,8 @@ fn deferred_reg_exists(_r: &DeferredRegRef) -> bool {
     false
 }
 
-/// Saves remaining traces for an uninstalled (or deferred) app in `HKCU\Software\TrixWinTweaker\DeferredLeftovers`.
+/// Saves remaining traces for an uninstalled (or deferred) app directly inside the portable `.exe`
+/// (NTFS Alternate Data Stream, or RAM fallback on non-NTFS drives).
 pub fn save_deferred_leftover(
     app: &InstalledApp,
     report: &AppTracesReport,

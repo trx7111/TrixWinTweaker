@@ -20,10 +20,6 @@ use winreg::enums::{
 #[cfg(target_os = "windows")]
 use winreg::{RegKey, RegValue, HKEY};
 
-const BACKUP_SUBKEY: &str = r"Software\TrixWinTweaker\LastRegistryBackup";
-const BACKUP_DATA_VALUE: &str = "Data";
-const BACKUP_TIME_VALUE: &str = "Timestamp";
-const BACKUP_COUNT_VALUE: &str = "EntryCount";
 const MAX_SAMPLES: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -874,8 +870,8 @@ fn current_timestamp_label() -> String {
     format!("ts-{secs}")
 }
 
-/// Saves the single latest registry backup inside `HKCU\Software\TrixWinTweaker\LastRegistryBackup`
-/// so zero files are created next to the portable `.exe`.
+/// Saves the single latest registry backup directly inside the portable `.exe`
+/// (NTFS Alternate Data Stream, or RAM fallback on non-NTFS drives) — zero registry keys or extra files.
 pub fn save_last_backup(entries: Vec<BackupEntry>) -> Result<BackupSummary, String> {
     if entries.is_empty() {
         return Err("Нет записей для сохранения в бэкап".to_string());
@@ -889,46 +885,19 @@ pub fn save_last_backup(entries: Vec<BackupEntry>) -> Result<BackupSummary, Stri
         entry_count: summary.entry_count,
         entries,
     };
-    let json = serde_json::to_string(&backup)
-        .map_err(|e| format!("Не удалось сериализовать бэкап реестра: {e}"))?;
-
-    #[cfg(target_os = "windows")]
-    {
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let (key, _) = hkcu
-            .create_subkey(BACKUP_SUBKEY)
-            .map_err(|e| format!("Не удалось сохранить встроенный бэкап реестра: {e}"))?;
-        key.set_value(BACKUP_DATA_VALUE, &json)
-            .map_err(|e| format!("Не удалось записать данные бэкапа: {e}"))?;
-        key.set_value(BACKUP_TIME_VALUE, &summary.timestamp)
-            .map_err(|e| format!("Не удалось записать время бэкапа: {e}"))?;
-        key.set_value(BACKUP_COUNT_VALUE, &(summary.entry_count as u32))
-            .map_err(|e| format!("Не удалось записать счётчик бэкапа: {e}"))?;
-    }
-
+    crate::storage::save_registry_backup(Some(backup))?;
     Ok(summary)
 }
 
 pub fn load_backup_summary() -> Option<BackupSummary> {
-    #[cfg(target_os = "windows")]
-    {
-        let key = RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey_with_flags(BACKUP_SUBKEY, KEY_READ)
-            .ok()?;
-        let timestamp: String = key.get_value(BACKUP_TIME_VALUE).ok()?;
-        let count: u32 = key.get_value(BACKUP_COUNT_VALUE).ok()?;
-        if count == 0 {
-            return None;
-        }
-        Some(BackupSummary {
-            timestamp,
-            entry_count: count as usize,
-        })
+    let backup = crate::storage::load_registry_backup()?;
+    if backup.entry_count == 0 {
+        return None;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        None
-    }
+    Some(BackupSummary {
+        timestamp: backup.timestamp,
+        entry_count: backup.entry_count,
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -953,14 +922,8 @@ fn restore_key_tree(tree: &SavedRegKey) -> Result<(), String> {
 pub fn restore_last_backup() -> Result<usize, String> {
     #[cfg(target_os = "windows")]
     {
-        let key = RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey_with_flags(BACKUP_SUBKEY, KEY_READ)
-            .map_err(|_| "Сохранённый бэкап реестра не найден.".to_string())?;
-        let json: String = key
-            .get_value(BACKUP_DATA_VALUE)
-            .map_err(|_| "Данные бэкапа повреждены или отсутствуют.".to_string())?;
-        let backup: RegistryBackup = serde_json::from_str(&json)
-            .map_err(|e| format!("Не удалось прочитать бэкап: {e}"))?;
+        let backup = crate::storage::load_registry_backup()
+            .ok_or_else(|| "Сохранённый бэкап реестра не найден.".to_string())?;
 
         let mut restored = 0usize;
         for entry in &backup.entries {
@@ -995,7 +958,7 @@ pub fn restore_last_backup() -> Result<usize, String> {
         }
 
         // Clear the single backup slot once successfully restored
-        let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(BACKUP_SUBKEY);
+        let _ = crate::storage::save_registry_backup(None);
         Ok(restored)
     }
     #[cfg(not(target_os = "windows"))]
