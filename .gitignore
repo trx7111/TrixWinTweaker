@@ -1,0 +1,9 @@
+/target/
+/TrixWinTweaker.exe
+/config.json
+*.pdb
+*.log
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
