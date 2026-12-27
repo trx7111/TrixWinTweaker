@@ -8,8 +8,8 @@ use crate::tweaks::cleanup::{
     program_files_x86, roaming_app_data, scan_directory_entries_filtered, scan_directory_filtered,
 };
 use crate::tweaks::{
-    format_bytes, ApplyReport, CleanupSection, InspectItem, RiskLevel, Tweak, TweakCategory,
-    TweakMetadata, TweakStatus,
+    format_bytes, ApplyReport, CleanupPreset, CleanupSection, InspectItem, RiskLevel, Tweak,
+    TweakCategory, TweakMetadata, TweakStatus,
 };
 
 fn collect_chromium_cache_dirs(user_data: &Path) -> Vec<PathBuf> {
@@ -23,11 +23,18 @@ fn collect_chromium_cache_dirs(user_data: &Path) -> Vec<PathBuf> {
         "ShaderCache",
         "GraphiteDawnCache",
         "BrowserMetrics",
+        "component_crx_cache",
+        "extensions_crx_cache",
+        "ProvenanceData",
     ] {
         let p = user_data.join(top);
         if p.exists() {
             dirs.push(p);
         }
+    }
+    let crashpad_reports = user_data.join("Crashpad").join("reports");
+    if crashpad_reports.exists() {
+        dirs.push(crashpad_reports);
     }
 
     if let Ok(entries) = fs::read_dir(user_data) {
@@ -50,8 +57,13 @@ fn collect_chromium_cache_dirs(user_data: &Path) -> Vec<PathBuf> {
                 for sub in [
                     "Code Cache",
                     "GPUCache",
+                    "GrShaderCache",
+                    "ShaderCache",
+                    "GraphiteDawnCache",
                     "DawnGraphiteCache",
                     "DawnWebGPUCache",
+                    "Media Cache",
+                    "component_crx_cache",
                 ] {
                     let p = path.join(sub);
                     if p.exists() {
@@ -132,10 +144,25 @@ fn collect_firefox_cache_dirs(profiles_root: &Path) -> Vec<PathBuf> {
                 if cache.exists() {
                     dirs.push(cache);
                 }
+                for sub in ["startupCache", "safebrowsing", "thumbnails", "jumpListCache"] {
+                    let p = path.join(sub);
+                    if p.exists() {
+                        dirs.push(p);
+                    }
+                }
             }
         }
     }
     dirs
+}
+
+fn push_unique_paths(target: &mut Vec<PathBuf>, extra: Vec<PathBuf>) {
+    let mut seen: HashSet<String> = target.iter().map(|p| path_exclusion_key(p)).collect();
+    for p in extra {
+        if seen.insert(path_exclusion_key(&p)) {
+            target.push(p);
+        }
+    }
 }
 
 fn find_msix_package_dirs(prefix: &str) -> Vec<PathBuf> {
@@ -273,7 +300,8 @@ impl AppCacheKind {
                     let html = l.join("Steam").join("htmlcache");
                     if html.exists() {
                         primary = Some(html.clone());
-                        caches.extend(collect_electron_cache_dirs(&html, false));
+                        push_unique_paths(&mut caches, collect_electron_cache_dirs(&html, false));
+                        push_unique_paths(&mut caches, collect_chromium_cache_dirs(&html));
                     }
                 }
                 let steam_pf = program_files_x86().join("Steam");
@@ -281,6 +309,7 @@ impl AppCacheKind {
                     if primary.is_none() {
                         primary = Some(steam_pf.clone());
                     }
+                    let mut extra = Vec::new();
                     for sub in [
                         PathBuf::from("appcache").join("httpcache"),
                         PathBuf::from("logs"),
@@ -288,9 +317,10 @@ impl AppCacheKind {
                     ] {
                         let p = steam_pf.join(sub);
                         if p.exists() {
-                            caches.push(p);
+                            extra.push(p);
                         }
                     }
+                    push_unique_paths(&mut caches, extra);
                 }
                 (primary, caches)
             }
@@ -426,6 +456,8 @@ struct AppCacheTweak {
     id: &'static str,
     name: &'static str,
     name_en: &'static str,
+    section: CleanupSection,
+    min_preset: CleanupPreset,
     risk: RiskLevel,
     description: &'static str,
     description_en: &'static str,
@@ -442,7 +474,7 @@ impl Tweak for AppCacheTweak {
             name: self.name,
             name_en: self.name_en,
             category: TweakCategory::Cleanup,
-            section: CleanupSection::AppsAndBrowsers,
+            section: self.section,
             risk: self.risk,
             description: self.description,
             description_en: self.description_en,
@@ -452,6 +484,7 @@ impl Tweak for AppCacheTweak {
             conflicts_with: &[],
             folder_path: primary,
             safe_for_select_all: self.risk == RiskLevel::Safe,
+            min_preset: self.min_preset,
             hide_when_unavailable: true,
             reversible: false,
         }
@@ -556,13 +589,16 @@ impl Tweak for AppCacheTweak {
 
 pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
     vec![
+        // --- Internet / Browsers ---
         Arc::new(AppCacheTweak {
             id: "cleanup_app_chrome",
             name: "Кэш Google Chrome",
             name_en: "Google Chrome Cache",
+            section: CleanupSection::Internet,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
-            description: "Очищает технический кэш страниц, Service Worker, метрик и шейдеров во всех профилях Chrome. Пароли, закладки, куки и история НЕ трогаются.",
-            description_en: "Cleans page, Service Worker, metrics, and GPU shader caches across all Chrome profiles. Passwords, bookmarks, cookies, and history are untouched.",
+            description: "Очищает технический кэш страниц, Service Worker, метрик, компонентов CRX, Crashpad и шейдеров во всех профилях Chrome. Пароли, закладки, куки, расширения и история НЕ трогаются.",
+            description_en: "Cleans page, Service Worker, metrics, CRX component, Crashpad, and GPU shader caches across all Chrome profiles. Passwords, bookmarks, cookies, extensions, and history are untouched.",
             warning: "Безопасно. Для более полной очистки желательно закрыть браузер перед применением.",
             warning_en: "Safe. Close Chrome beforehand so locked cache files can also be removed.",
             kind: AppCacheKind::Chromium(&["Google", "Chrome", "User Data"]),
@@ -571,20 +607,37 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_edge",
             name: "Кэш Microsoft Edge",
             name_en: "Microsoft Edge Cache",
+            section: CleanupSection::Internet,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
-            description: "Очищает технический кэш страниц, Service Worker, BrowserMetrics и шейдеров во всех профилях Microsoft Edge. Пароли, куки и история НЕ затрагиваются.",
-            description_en: "Cleans page, Service Worker, BrowserMetrics, and GPU shader caches across all Microsoft Edge profiles. Passwords, cookies, and history are untouched.",
+            description: "Очищает технический кэш страниц, Service Worker, BrowserMetrics, component_crx_cache, ProvenanceData и шейдеров во всех профилях Microsoft Edge. Пароли, куки, расширения и история НЕ затрагиваются.",
+            description_en: "Cleans page, Service Worker, BrowserMetrics, component_crx_cache, ProvenanceData, and GPU shader caches across all Microsoft Edge profiles. Passwords, cookies, extensions, and history are untouched.",
             warning: "Безопасно. Занятые открытым браузером файлы будут пропущены.",
             warning_en: "Safe. Files locked by a running Edge instance are skipped.",
             kind: AppCacheKind::Chromium(&["Microsoft", "Edge", "User Data"]),
         }),
         Arc::new(AppCacheTweak {
+            id: "cleanup_app_centbrowser",
+            name: "Кэш CentBrowser",
+            name_en: "CentBrowser Cache",
+            section: CleanupSection::Internet,
+            min_preset: CleanupPreset::Standard,
+            risk: RiskLevel::Safe,
+            description: "Очищает технический кэш страниц, Code Cache, Media Cache, Service Worker, component_crx_cache, Crashpad и GPU-кэш во всех профилях CentBrowser. Пароли, куки, закладки, расширения и история НЕ трогаются.",
+            description_en: "Cleans page, Code Cache, Media Cache, Service Worker, component_crx_cache, Crashpad, and GPU caches across all CentBrowser profiles. Passwords, cookies, bookmarks, extensions, and history are untouched.",
+            warning: "Безопасно. Для максимальной очистки закройте CentBrowser перед применением.",
+            warning_en: "Safe. Close CentBrowser before applying for the most complete cleanup.",
+            kind: AppCacheKind::Chromium(&["CentBrowser", "User Data"]),
+        }),
+        Arc::new(AppCacheTweak {
             id: "cleanup_app_yandex",
             name: "Кэш Яндекс Браузера",
             name_en: "Yandex Browser Cache",
+            section: CleanupSection::Internet,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
-            description: "Очищает кэш страниц, Service Worker и шейдеров во всех профилях Яндекс Браузера без удаления паролей, закладок и куки.",
-            description_en: "Cleans page, Service Worker, and shader caches across all Yandex Browser profiles without touching passwords, bookmarks, or cookies.",
+            description: "Очищает кэш страниц, Service Worker, компонентов и шейдеров во всех профилях Яндекс Браузера без удаления паролей, закладок, расширений и куки.",
+            description_en: "Cleans page, Service Worker, component, and shader caches across all Yandex Browser profiles without touching passwords, bookmarks, extensions, or cookies.",
             warning: "Безопасно. Закройте браузер для максимальной очистки.",
             warning_en: "Safe. Close the browser for the most complete cleanup.",
             kind: AppCacheKind::Chromium(&["Yandex", "YandexBrowser", "User Data"]),
@@ -593,9 +646,11 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_brave",
             name: "Кэш Brave Browser",
             name_en: "Brave Browser Cache",
+            section: CleanupSection::Internet,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
-            description: "Очищает технический кэш страниц, Service Worker и шейдеров Brave. Пароли, закладки и сессии не удаляются.",
-            description_en: "Cleans Brave page, Service Worker, and shader caches. Passwords, bookmarks, and sessions remain intact.",
+            description: "Очищает технический кэш страниц, Service Worker, компонентов и шейдеров Brave. Пароли, закладки, расширения и сессии не удаляются.",
+            description_en: "Cleans Brave page, Service Worker, component, and shader caches. Passwords, bookmarks, extensions, and sessions remain intact.",
             warning: "Безопасно. Закройте Brave перед очисткой, если он открыт.",
             warning_en: "Safe. Close Brave before cleaning if it is running.",
             kind: AppCacheKind::Chromium(&["BraveSoftware", "Brave-Browser", "User Data"]),
@@ -604,6 +659,8 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_opera",
             name: "Кэш Opera / Opera GX",
             name_en: "Opera / Opera GX Cache",
+            section: CleanupSection::Internet,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
             description: "Очищает технический кэш Opera и Opera GX без удаления паролей, закладок и открытых вкладок.",
             description_en: "Cleans Opera and Opera GX technical caches without removing passwords, bookmarks, or open tabs.",
@@ -615,9 +672,11 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_vivaldi",
             name: "Кэш Vivaldi",
             name_en: "Vivaldi Cache",
+            section: CleanupSection::Internet,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
-            description: "Очищает кэш страниц, Service Worker и GPU-кэш Vivaldi. Логины, закладки и история не затрагиваются.",
-            description_en: "Cleans Vivaldi page, Service Worker, and GPU caches. Logins, bookmarks, and history are untouched.",
+            description: "Очищает кэш страниц, Service Worker, компонентов и GPU-кэш Vivaldi. Логины, закладки, расширения и история не затрагиваются.",
+            description_en: "Cleans Vivaldi page, Service Worker, component, and GPU caches. Logins, bookmarks, extensions, and history are untouched.",
             warning: "Безопасно. Занятые открытым браузером файлы пропускаются.",
             warning_en: "Safe. Files locked by a running browser are skipped.",
             kind: AppCacheKind::Chromium(&["Vivaldi", "User Data"]),
@@ -626,17 +685,22 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_firefox",
             name: "Кэш Mozilla Firefox",
             name_en: "Mozilla Firefox Cache",
+            section: CleanupSection::Internet,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
-            description: "Очищает только папки cache2\\entries во всех профилях Firefox. Пароли, куки и закладки хранятся отдельно и не трогаются.",
-            description_en: "Cleans only cache2\\entries across all Firefox profiles. Passwords, cookies, and bookmarks are untouched.",
+            description: "Очищает cache2\\entries, startupCache, safebrowsing, thumbnails и jumpListCache во всех профилях Firefox. Пароли, куки, расширения и закладки НЕ трогаются.",
+            description_en: "Cleans cache2\\entries, startupCache, safebrowsing, thumbnails, and jumpListCache across all Firefox profiles. Passwords, cookies, extensions, and bookmarks are untouched.",
             warning: "Безопасно. Желательно закрыть Firefox перед применением.",
             warning_en: "Safe. Close Firefox beforehand for best results.",
             kind: AppCacheKind::Firefox,
         }),
+        // --- Apps & Games ---
         Arc::new(AppCacheTweak {
             id: "cleanup_app_discord",
             name: "Кэш Discord",
             name_en: "Discord Cache",
+            section: CleanupSection::AppsAndBrowsers,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
             description: "Удаляет кэшированные картинки, гифки и скрипты Discord (Cache, Code Cache, GPUCache). Вход в аккаунт и настройки сохраняются.",
             description_en: "Removes cached images, GIFs, and scripts from Discord (Cache, Code Cache, GPUCache). Account login and settings stay intact.",
@@ -648,9 +712,11 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_steam",
             name: "Кэш Steam",
             name_en: "Steam Cache",
+            section: CleanupSection::AppsAndBrowsers,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
-            description: "Очищает кэш встроенного браузера магазина Steam (htmlcache, httpcache), логи и дампы. Игры, сохранения и вход не трогает.",
-            description_en: "Cleans Steam's built-in store browser cache (htmlcache, httpcache), logs, and crash dumps. Games, saves, and login are untouched.",
+            description: "Очищает кэш встроенного браузера магазина Steam (htmlcache включая Default\\Cache, Code Cache, Service Worker, httpcache), логи и дампы. Игры, сохранения и вход не трогает.",
+            description_en: "Cleans Steam's built-in store browser cache (htmlcache including Default\\Cache, Code Cache, Service Worker, httpcache), logs, and crash dumps. Games, saves, and login are untouched.",
             warning: "Безопасно. Закройте Steam перед очисткой, чтобы освободить все файлы кэша.",
             warning_en: "Safe. Close Steam before cleaning to free locked cache files.",
             kind: AppCacheKind::Steam,
@@ -659,6 +725,8 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_epic",
             name: "Кэш Epic Games Launcher",
             name_en: "Epic Games Launcher Cache",
+            section: CleanupSection::AppsAndBrowsers,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
             description: "Удаляет веб-кэш магазина (webcache), логи и отчёты о сбоях Epic Games Launcher. Игры и аккаунт не затрагиваются.",
             description_en: "Removes Epic Games Launcher webcache, logs, and crash reports. Games and login stay intact.",
@@ -670,6 +738,8 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_battlenet",
             name: "Кэш Battle.net",
             name_en: "Battle.net Cache",
+            section: CleanupSection::AppsAndBrowsers,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
             description: "Удаляет кэш лаунчера Battle.net и временные файлы телеметрии Blizzard. Игры и вход не затрагиваются.",
             description_en: "Removes Battle.net launcher cache and temporary telemetry files. Games and login remain untouched.",
@@ -681,6 +751,8 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_vscode",
             name: "Кэш Visual Studio Code",
             name_en: "Visual Studio Code Cache",
+            section: CleanupSection::AppsAndBrowsers,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
             description: "Очищает технический кэш VS Code (Cache, Code Cache, GPUCache, CachedData, логи). Настройки, проекты и расширения сохраняются.",
             description_en: "Cleans VS Code technical caches (Cache, Code Cache, GPUCache, CachedData, logs). Settings, projects, and extensions stay intact.",
@@ -692,6 +764,8 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_cursor",
             name: "Кэш Cursor",
             name_en: "Cursor Cache",
+            section: CleanupSection::AppsAndBrowsers,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
             description: "Очищает только технический кэш Cursor (Cache, Code Cache, GPUCache, CachedData, логи). Настройки, аккаунт и чаты не трогает.",
             description_en: "Cleans only Cursor technical caches (Cache, Code Cache, GPUCache, CachedData, logs). Settings, login, and chats stay intact.",
@@ -703,6 +777,8 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_antigravity",
             name: "Кэш Antigravity",
             name_en: "Antigravity Cache",
+            section: CleanupSection::AppsAndBrowsers,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
             description: "Очищает только технический кэш интерфейса и шейдеров Antigravity (Cache, Code Cache, GPUCache, GrShaderCache, логи). Диалоги, настройки и вход НЕ трогаются.",
             description_en: "Cleans only Antigravity UI and GPU shader caches (Cache, Code Cache, GPUCache, GrShaderCache, logs). Chats, settings, and login are untouched.",
@@ -714,6 +790,8 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_spotify",
             name: "Кэш Spotify",
             name_en: "Spotify Cache",
+            section: CleanupSection::AppsAndBrowsers,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
             description: "Очищает кэш прослушанных треков и обложек (Spotify\\Data и Storage). Аккаунт и плейлисты не удаляются.",
             description_en: "Cleans streamed track and cover caches (Spotify\\Data and Storage). Account and playlists stay intact.",
@@ -725,6 +803,8 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_chatgpt",
             name: "Кэш ChatGPT Desktop",
             name_en: "ChatGPT Desktop Cache",
+            section: CleanupSection::AppsAndBrowsers,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
             description: "Очищает только кэш интерфейса и скриптов ChatGPT Desktop (Cache, Code Cache, GPUCache). Аккаунт, сессия и переписки НЕ трогаются.",
             description_en: "Cleans only ChatGPT Desktop UI/script caches (Cache, Code Cache, GPUCache). Login, sessions, and conversations are untouched.",
@@ -736,6 +816,8 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_codex",
             name: "Кэш OpenAI Codex Desktop",
             name_en: "OpenAI Codex Desktop Cache",
+            section: CleanupSection::AppsAndBrowsers,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
             description: "Очищает технический кэш, отчёты Crashpad и логи OpenAI Codex (Cache, GPUCache, Crashpad, Logs). Аккаунт, сессии и локальные данные не трогаются.",
             description_en: "Cleans OpenAI Codex technical cache, Crashpad dumps, and logs (Cache, GPUCache, Crashpad, Logs). Login, sessions, and app data stay intact.",
@@ -747,6 +829,8 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_copilot",
             name: "Кэш GitHub Copilot",
             name_en: "GitHub Copilot Cache",
+            section: CleanupSection::AppsAndBrowsers,
+            min_preset: CleanupPreset::Safe,
             risk: RiskLevel::Safe,
             description: "Очищает локальный кэш и временные файлы расширения/агента GitHub Copilot.",
             description_en: "Cleans local cache and temporary files of GitHub Copilot.",
@@ -758,11 +842,13 @@ pub fn app_cache_tweaks() -> Vec<Arc<dyn Tweak>> {
             id: "cleanup_app_huggingface",
             name: "Кэш моделей Hugging Face",
             name_en: "Hugging Face Models Cache",
+            section: CleanupSection::AppsAndBrowsers,
+            min_preset: CleanupPreset::Aggressive,
             risk: RiskLevel::Caution,
             description: "Очищает папку ~/.cache/huggingface со скачанными весами, токенизаторами и кэшем моделей ИИ.",
             description_en: "Cleans ~/.cache/huggingface containing downloaded AI model weights, tokenizers, and hub caches.",
-            warning: "Осторожно! Приложениям с локальными ИИ-моделями придётся заново скачать удалённые веса из интернета. Не отмечается кнопкой «Выбрать всё».",
-            warning_en: "Caution! Apps using local AI models will have to re-download deleted weights from the internet. Not included in Select All.",
+            warning: "Осторожно! Приложениям с локальными ИИ-моделями придётся заново скачать удалённые веса из интернета. Не отмечается в «Безопасном» и «Стандартном».",
+            warning_en: "Caution! Apps using local AI models will have to re-download deleted weights from the internet. Excluded from Safe and Standard presets.",
             kind: AppCacheKind::HuggingFaceCache,
         }),
     ]
@@ -788,24 +874,75 @@ mod tests {
         let root = make_temp_dir("trix_chromium_test");
         let default_prof = root.join("Default");
         let cache_data = default_prof.join("Cache").join("Cache_Data");
+        let media_cache = default_prof.join("Media Cache");
         let sw_cache = default_prof.join("Service Worker").join("CacheStorage");
         let metrics = root.join("BrowserMetrics");
+        let crx_cache = root.join("component_crx_cache");
         let cookies_dir = default_prof.join("Network");
+        let extensions_dir = default_prof.join("Extensions");
         let local_storage = default_prof.join("Local Storage");
         fs::create_dir_all(&cache_data).unwrap();
+        fs::create_dir_all(&media_cache).unwrap();
         fs::create_dir_all(&sw_cache).unwrap();
         fs::create_dir_all(&metrics).unwrap();
+        fs::create_dir_all(&crx_cache).unwrap();
         fs::create_dir_all(&cookies_dir).unwrap();
+        fs::create_dir_all(&extensions_dir).unwrap();
         fs::create_dir_all(&local_storage).unwrap();
 
         let collected = collect_chromium_cache_dirs(&root);
         assert!(collected.contains(&cache_data));
+        assert!(collected.contains(&media_cache));
         assert!(collected.contains(&sw_cache));
         assert!(collected.contains(&metrics));
+        assert!(collected.contains(&crx_cache));
         assert!(!collected.contains(&cookies_dir));
+        assert!(!collected.contains(&extensions_dir));
         assert!(!collected.contains(&local_storage));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn firefox_collector_picks_extended_caches_only() {
+        let root = make_temp_dir("trix_firefox_test");
+        let prof = root.join("abcd.default-release");
+        let cache2 = prof.join("cache2").join("entries");
+        let startup = prof.join("startupCache");
+        let safebrowsing = prof.join("safebrowsing");
+        let bookmarks = prof.join("bookmarkbackups");
+        fs::create_dir_all(&cache2).unwrap();
+        fs::create_dir_all(&startup).unwrap();
+        fs::create_dir_all(&safebrowsing).unwrap();
+        fs::create_dir_all(&bookmarks).unwrap();
+
+        let collected = collect_firefox_cache_dirs(&root);
+        assert!(collected.contains(&cache2));
+        assert!(collected.contains(&startup));
+        assert!(collected.contains(&safebrowsing));
+        assert!(!collected.contains(&bookmarks));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn steam_htmlcache_picks_nested_chromium_default_cache() {
+        let html = make_temp_dir("trix_steam_htmlcache_test");
+        let nested_cache = html.join("Default").join("Cache").join("Cache_Data");
+        let nested_code = html.join("Default").join("Code Cache");
+        let top_gpu = html.join("GPUCache");
+        fs::create_dir_all(&nested_cache).unwrap();
+        fs::create_dir_all(&nested_code).unwrap();
+        fs::create_dir_all(&top_gpu).unwrap();
+
+        let mut caches = Vec::new();
+        push_unique_paths(&mut caches, collect_electron_cache_dirs(&html, false));
+        push_unique_paths(&mut caches, collect_chromium_cache_dirs(&html));
+        assert!(caches.contains(&nested_cache));
+        assert!(caches.contains(&nested_code));
+        assert!(caches.contains(&top_gpu));
+
+        let _ = fs::remove_dir_all(&html);
     }
 
     #[test]

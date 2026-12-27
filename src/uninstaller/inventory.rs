@@ -17,6 +17,8 @@ pub enum LeftoverOrigin {
     DeferredByUser,
     BrokenUninstallEntry,
     OrphanedDataAndRegistry,
+    OrphanedAppData,
+    OrphanedRegistryOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +144,7 @@ pub struct InstalledApp {
     pub is_system_component: bool,
     pub is_leftover_only: bool,
     pub leftover_origin: Option<LeftoverOrigin>,
+    pub extra_leftover_paths: Vec<PathBuf>,
 }
 
 impl InstalledApp {
@@ -810,6 +813,7 @@ fn scan_hive_uninstall(hive: &'static str, wow32: bool, out: &mut Vec<InstalledA
             is_system_component,
             is_leftover_only: false,
             leftover_origin: None,
+            extra_leftover_paths: Vec::new(),
         });
     }
 }

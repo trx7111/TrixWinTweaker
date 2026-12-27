@@ -249,6 +249,18 @@ fn hover_info_for_app(item: &InstalledApp, lang: Language) -> HoverInfo {
             (Some(LeftoverOrigin::BrokenUninstallEntry), Language::En) => {
                 "The uninstaller and install folder are missing; only a registry entry remains."
             }
+            (Some(LeftoverOrigin::OrphanedAppData), Language::Ru) => {
+                "Программа не найдена среди установленных, но остались её профиль Electron / папка -updater или данные в AppData/ProgramData."
+            }
+            (Some(LeftoverOrigin::OrphanedAppData), Language::En) => {
+                "The app is not installed anymore, but its Electron profile, -updater folder, or AppData/ProgramData directories remain."
+            }
+            (Some(LeftoverOrigin::OrphanedRegistryOnly), Language::Ru) => {
+                "Программа удалена, но от неё осталась пустая ветка в реестре HKCU\\Software."
+            }
+            (Some(LeftoverOrigin::OrphanedRegistryOnly), Language::En) => {
+                "The app was uninstalled, leaving behind an empty HKCU\\Software registry shell."
+            }
             (_, Language::Ru) => {
                 "Программа не найдена среди установленных, но остались её папка в AppData/ProgramData и ветка в реестре."
             }
@@ -971,8 +983,8 @@ pub fn render(
                     .to_string(),
                     description: tr(
                         lang,
-                        "Поднимает наверх программы, от которых остались следы после удаления (отложенные вами, битые записи Uninstall и осиротевшие папки в AppData/ProgramData + реестре).",
-                        "Pins already-uninstalled apps with leftover traces to the top (deferred by you, broken Uninstall entries, and orphaned AppData/ProgramData + registry pairs).",
+                        "Поднимает наверх программы, от которых остались следы после удаления (отложенные вами, битые/пустые записи Uninstall _is1, профили Electron и папки -updater в AppData/ProgramData, а также пустые ветки реестра).",
+                        "Pins already-uninstalled apps with leftover traces to the top (deferred by you, broken/stub _is1 Uninstall keys, Electron profiles and -updater folders in AppData/ProgramData, and empty registry shells).",
                     )
                     .to_string(),
                     warning: Some(
@@ -1811,8 +1823,11 @@ pub fn render(
             }
             AppRowAction::RequestUninstallSingle(id) => {
                 if let Some(item) = app.installed_apps.iter().find(|a| a.id == id).cloned() {
+                    let fast_auto = app.uninstall_fast_silent && !app.uninstall_force_mode;
                     if item.is_leftover_only {
                         app.request_leftover_cleanup_prompt(item, ui.ctx());
+                    } else if fast_auto {
+                        app.start_uninstall_apps(vec![item], ui.ctx());
                     } else {
                         app.pending_uninstall_confirm = Some(vec![item]);
                     }
@@ -1894,9 +1909,35 @@ pub fn render(
                 // Sub-options when Standard mode is active (matching Screen 1!)
                 if !app.uninstall_force_mode {
                     ui.add_space(6.0);
-                    for (flag_idx, active, label, desc) in [
-                        (0u8, app.uninstall_fast_silent, tr(lang, "Ускорить", "Fast"), tr(lang, "Ускорить стандартный деинсталлятор, скрывая необязательные окна.", "Speed up the native uninstaller by hiding optional dialogs.")),
-                        (1u8, app.uninstall_skip_traces, tr(lang, "Без следов", "No traces"), tr(lang, "Только стандартный деинсталлятор. Без поиска следов.", "Only run the native uninstaller. Without leftover trace scanning.")),
+                    for (flag_idx, active, label, desc, warn, risk) in [
+                        (
+                            0u8,
+                            app.uninstall_fast_silent,
+                            tr(lang, "Ускорить", "Fast"),
+                            tr(
+                                lang,
+                                "Автоудаление без подтверждений: пропускает диалоги программы, автоматически прокликивает окна деинсталлятора (включая «Да / Удалить / Далее / Готово») и сразу очищает все следы (файлы в Корзину, бэкап реестра во встроенном хранилище). В связке с «Без следов» хвосты автоматически переносятся в раздел «Следы».",
+                                "Hands-free removal without confirmations: runs quietly, auto-clicks uninstaller dialogs (Yes / Uninstall / Next / Finish), and cleans all traces automatically (files to Recycle Bin, embedded registry backup). Combined with 'No traces', leftovers move to 'Traces'.",
+                            ),
+                            Some(tr(
+                                lang,
+                                "Удаление начинается сразу после нажатия кнопки «Удалить». Запросы на перезагрузку автоматически отклоняются.",
+                                "Removal starts immediately when clicking Uninstall. Reboot prompts are automatically declined.",
+                            )),
+                            RiskLevel::Caution,
+                        ),
+                        (
+                            1u8,
+                            app.uninstall_skip_traces,
+                            tr(lang, "Без следов", "No traces"),
+                            tr(
+                                lang,
+                                "Только штатный деинсталлятор без удаления хвостов. Оставшиеся следы автоматически переносятся в раздел «Следы» со значком на углу — их можно будет очистить позже.",
+                                "Runs only the native uninstaller without deleting leftovers. Remaining traces are automatically moved to 'Traces' with a corner badge for later cleanup.",
+                            ),
+                            None,
+                            RiskLevel::Safe,
+                        ),
                     ] {
                         let r = ui
                             .add(
@@ -1919,8 +1960,8 @@ pub fn render(
                             *next_hovered = Some(HoverInfo {
                                 title: label.to_string(),
                                 description: desc.to_string(),
-                                warning: None,
-                                risk: RiskLevel::Safe,
+                                warning: warn.map(String::from),
+                                risk,
                                 detail: None,
                             });
                         }

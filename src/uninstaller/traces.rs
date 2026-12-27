@@ -168,9 +168,9 @@ pub fn is_hard_blocked_fs_path(path: &Path) -> bool {
     if let Some(after_users) = rest.strip_prefix("users\\") {
         let mut comps = after_users.split('\\').filter(|c| !c.is_empty());
         let _user = comps.next();
-        match (comps.next(), comps.next(), comps.next()) {
-            (None, _, _) => return true,
-            (Some(sub), None, _)
+        match (comps.next(), comps.next(), comps.next(), comps.next()) {
+            (None, _, _, _) => return true,
+            (Some(sub), None, _, _)
                 if matches!(
                     sub,
                     "appdata"
@@ -192,17 +192,18 @@ pub fn is_hard_blocked_fs_path(path: &Path) -> bool {
             {
                 return true;
             }
-            (Some("appdata"), Some(bucket), None)
+            (Some("appdata"), Some(bucket), None, _)
                 if matches!(bucket, "local" | "roaming" | "locallow") =>
             {
                 return true;
             }
-            (Some("appdata"), Some("local"), Some(leaf))
+            (Some("appdata"), Some("local"), Some(leaf), None)
                 if matches!(leaf, "temp" | "packages" | "programs" | "microsoft") =>
             {
                 return true;
             }
-            (Some("appdata"), Some("roaming"), Some("microsoft")) => return true,
+            (Some("appdata"), Some("local"), Some("microsoft"), Some(_)) => return true,
+            (Some("appdata"), Some("roaming"), Some("microsoft"), _) => return true,
             _ => {}
         }
     }
@@ -1740,6 +1741,104 @@ pub fn scan_app_traces(app: &InstalledApp, all_apps: &[InstalledApp]) -> AppTrac
                 &mut items,
             );
         }
+    } else if app.leftover_origin == Some(LeftoverOrigin::OrphanedAppData) {
+        let mut bases = Vec::new();
+        if let Some(r) = roaming_app_data() {
+            bases.push(r);
+        }
+        if let Some(l) = local_app_data() {
+            bases.push(l);
+        }
+        bases.push(program_data());
+        for base in bases {
+            let cand = base.join(&app.name);
+            if cand.is_dir() && !is_hard_blocked_fs_path(&cand) {
+                push_fs_folder_trace(
+                    &cand,
+                    TraceConfidence::High,
+                    "Остаточная папка удалённой программы",
+                    "Leftover folder of uninstalled app",
+                    &mut seen,
+                    &mut items,
+                );
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut b1 = MAX_REG_SUBKEYS_PER_ROOT;
+            push_reg_key_tree(
+                "HKCU",
+                &format!(r"Software\{}", app.name),
+                false,
+                TraceConfidence::High,
+                "Остаточный раздел реестра удалённой программы",
+                "Leftover registry key of uninstalled app",
+                0,
+                &mut b1,
+                &mut seen,
+                &mut items,
+            );
+            let app_tok = compact_alnum(&app.name);
+            if app_tok.len() >= 5 {
+                let fu_path =
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppSwitched";
+                if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
+                    .open_subkey_with_flags(fu_path, KEY_READ | KEY_WOW64_64KEY)
+                {
+                    for (val_name, _) in key.enum_values().flatten() {
+                        let low = val_name.to_lowercase();
+                        let matched_delim = low
+                            .split(|c: char| !c.is_alphanumeric())
+                            .any(|seg| seg == app_tok);
+                        if matched_delim {
+                            push_reg_value_trace(
+                                "HKCU",
+                                fu_path,
+                                false,
+                                &val_name,
+                                TraceConfidence::High,
+                                "Остаточная запись истории запусков (FeatureUsage)",
+                                "Leftover launch history entry (FeatureUsage)",
+                                &mut seen,
+                                &mut items,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    } else if app.leftover_origin == Some(LeftoverOrigin::OrphanedRegistryOnly) {
+        #[cfg(target_os = "windows")]
+        if let Some(subkey) = app.regedit_path.strip_prefix(r"HKEY_CURRENT_USER\") {
+            if !subkey.is_empty() && !is_hard_blocked_reg_path("HKCU", subkey) {
+                let mut budget = MAX_REG_SUBKEYS_PER_ROOT;
+                push_reg_key_tree(
+                    "HKCU",
+                    subkey,
+                    false,
+                    TraceConfidence::High,
+                    "Пустая остаточная ветка реестра удалённой программы",
+                    "Empty leftover registry branch of uninstalled app",
+                    0,
+                    &mut budget,
+                    &mut seen,
+                    &mut items,
+                );
+            }
+        }
+    }
+
+    for extra_path in &app.extra_leftover_paths {
+        if extra_path.is_dir() && !is_hard_blocked_fs_path(extra_path) {
+            push_fs_folder_trace(
+                extra_path,
+                TraceConfidence::High,
+                "Остаточная папка удалённой программы",
+                "Leftover folder of uninstalled app",
+                &mut seen,
+                &mut items,
+            );
+        }
     }
 
     // 2. InstallLocation folder (High)
@@ -1771,6 +1870,21 @@ pub fn scan_app_traces(app: &InstalledApp, all_apps: &[InstalledApp]) -> AppTrac
 
     // 3. AppData / ProgramData folders
     scan_data_roots_for_app(app, all_apps, &mut seen, &mut items);
+
+    // 3b. Known extra caches/data paths from embedded Winapp2 database
+    // (shared vendor caches stay Medium so they are never auto-checked!)
+    for extra in crate::tweaks::winapp2::match_known_app_paths(&app.name, &app.publisher) {
+        if !is_hard_blocked_fs_path(&extra.path) {
+            let confidence = if extra.shared_vendor_cache {
+                TraceConfidence::Medium
+            } else {
+                TraceConfidence::High
+            };
+            let reason_ru = format!("Известный кэш/данные из базы Winapp2 ({})", extra.label);
+            let reason_en = format!("Known cache/data from Winapp2 database ({})", extra.label);
+            push_fs_folder_trace(&extra.path, confidence, &reason_ru, &reason_en, &mut seen, &mut items);
+        }
+    }
 
     // 4. Shortcuts
     scan_shortcuts_for_app(
@@ -1860,6 +1974,7 @@ mod tests {
             is_system_component: false,
             is_leftover_only: false,
             leftover_origin: None,
+            extra_leftover_paths: Vec::new(),
         }
     }
 

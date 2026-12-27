@@ -30,138 +30,265 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccentColor {
+    Green,
+    Blue,
+    Orange,
+    Pink,
+    Mint,
+}
+
+impl AccentColor {
+    pub const ALL: [AccentColor; 5] = [
+        AccentColor::Green,
+        AccentColor::Blue,
+        AccentColor::Orange,
+        AccentColor::Pink,
+        AccentColor::Mint,
+    ];
+
+    pub fn color(self) -> Color32 {
+        match self {
+            AccentColor::Green => Color32::from_rgb(0x90, 0xD0, 0x61),
+            AccentColor::Blue => Color32::from_rgb(0x58, 0x81, 0xAF),
+            AccentColor::Orange => Color32::from_rgb(0xF5, 0x6D, 0x57),
+            AccentColor::Pink => Color32::from_rgb(0xEE, 0x7E, 0x74),
+            AccentColor::Mint => Color32::from_rgb(0x00, 0x9B, 0x95),
+        }
+    }
+
+    pub fn hex(self) -> &'static str {
+        match self {
+            AccentColor::Green => "#90D061",
+            AccentColor::Blue => "#5881AF",
+            AccentColor::Orange => "#F56D57",
+            AccentColor::Pink => "#EE7E74",
+            AccentColor::Mint => "#009B95",
+        }
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (AccentColor::Green, Language::Ru) => "Зелёный",
+            (AccentColor::Green, Language::En) => "Green",
+            (AccentColor::Blue, Language::Ru) => "Синий",
+            (AccentColor::Blue, Language::En) => "Blue",
+            (AccentColor::Orange, Language::Ru) => "Оранжевый",
+            (AccentColor::Orange, Language::En) => "Orange",
+            (AccentColor::Pink, Language::Ru) => "Розовый",
+            (AccentColor::Pink, Language::En) => "Pink",
+            (AccentColor::Mint, Language::Ru) => "Мятный",
+            (AccentColor::Mint, Language::En) => "Mint",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeId {
     #[default]
-    AdamxDark,
-    MidnightPurple,
-    ObsidianDark,
-    EmeraldNight,
-    CleanLight,
+    #[serde(alias = "AdamxDark")]
+    Graphite,
+    Amoled,
+    #[serde(alias = "EmeraldNight")]
+    Emerald,
+    Gray,
+    #[serde(alias = "ObsidianDark", alias = "MidnightPurple")]
+    Obsidian,
+    #[serde(alias = "CleanLight")]
+    Light,
+    Retro,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 5] = [
-        ThemeId::AdamxDark,
-        ThemeId::MidnightPurple,
-        ThemeId::ObsidianDark,
-        ThemeId::EmeraldNight,
-        ThemeId::CleanLight,
+    pub const ALL: [ThemeId; 7] = [
+        ThemeId::Graphite,
+        ThemeId::Amoled,
+        ThemeId::Emerald,
+        ThemeId::Gray,
+        ThemeId::Obsidian,
+        ThemeId::Light,
+        ThemeId::Retro,
     ];
 
     pub fn label_for(self, lang: Language) -> &'static str {
         match (self, lang) {
-            (ThemeId::AdamxDark, Language::Ru) => "Графит (Adamx)",
-            (ThemeId::AdamxDark, Language::En) => "Slate Dark (Adamx)",
-            (ThemeId::MidnightPurple, Language::Ru) => "Тёмно-фиолетовая",
-            (ThemeId::MidnightPurple, Language::En) => "Midnight Purple",
-            (ThemeId::ObsidianDark, Language::Ru) => "Обсидиан",
-            (ThemeId::ObsidianDark, Language::En) => "Obsidian Dark",
-            (ThemeId::EmeraldNight, Language::Ru) => "Изумрудная ночь",
-            (ThemeId::EmeraldNight, Language::En) => "Emerald Night",
-            (ThemeId::CleanLight, Language::Ru) => "Светлая",
-            (ThemeId::CleanLight, Language::En) => "Clean Light",
+            (ThemeId::Graphite, Language::Ru) => "Графит",
+            (ThemeId::Graphite, Language::En) => "Graphite",
+            (ThemeId::Amoled, _) => "Amoled",
+            (ThemeId::Emerald, Language::Ru) => "Изумруд",
+            (ThemeId::Emerald, Language::En) => "Emerald",
+            (ThemeId::Gray, _) => "Gray",
+            (ThemeId::Obsidian, Language::Ru) => "Обсидиан",
+            (ThemeId::Obsidian, Language::En) => "Obsidian",
+            (ThemeId::Light, Language::Ru) => "Светлая",
+            (ThemeId::Light, Language::En) => "Light",
+            (ThemeId::Retro, Language::Ru) => "Ретро",
+            (ThemeId::Retro, Language::En) => "Retro (Win98)",
         }
     }
 
     pub fn palette(self) -> ThemePalette {
         match self {
-            ThemeId::AdamxDark => ThemePalette {
-                bg_canvas: Color32::from_rgb(0x0E, 0x13, 0x18),
-                bg_sidebar: Color32::from_rgb(0x0A, 0x0E, 0x13),
-                bg_card: Color32::from_rgb(0x14, 0x1A, 0x22),
-                bg_elevated: Color32::from_rgb(0x19, 0x21, 0x2B),
-                bg_row_hover: Color32::from_rgb(0x1A, 0x23, 0x2E),
-                bg_row_selected: Color32::from_rgb(0x15, 0x24, 0x33),
-                border: Color32::from_rgb(0x21, 0x2B, 0x38),
-                border_subtle: Color32::from_rgb(0x1B, 0x23, 0x2E),
-                accent: Color32::from_rgb(0x0E, 0xA5, 0xE9),
-                accent_hover: Color32::from_rgb(0x38, 0xBD, 0xF8),
-                text_primary: Color32::from_rgb(0xED, 0xF2, 0xF7),
-                text_secondary: Color32::from_rgb(0x94, 0xA3, 0xB8),
-                text_muted: Color32::from_rgb(0x64, 0x74, 0x8B),
+            ThemeId::Graphite => ThemePalette {
+                bg_canvas: Color32::from_rgb(0x11, 0x15, 0x1B),
+                bg_sidebar: Color32::from_rgb(0x0D, 0x10, 0x15),
+                bg_card: Color32::from_rgb(0x17, 0x1C, 0x24),
+                bg_elevated: Color32::from_rgb(0x1E, 0x25, 0x2F),
+                bg_row_hover: Color32::from_rgb(0x21, 0x29, 0x35),
+                bg_row_selected: Color32::from_rgb(0x19, 0x28, 0x36),
+                border: Color32::from_rgb(0x28, 0x32, 0x40),
+                border_subtle: Color32::from_rgb(0x1F, 0x27, 0x33),
+                accent: Color32::from_rgb(0x58, 0x81, 0xAF),
+                accent_hover: Color32::from_rgb(0x73, 0x9C, 0xC8),
+                text_primary: Color32::from_rgb(0xEC, 0xF1, 0xF6),
+                text_secondary: Color32::from_rgb(0x98, 0xA6, 0xB8),
+                text_muted: Color32::from_rgb(0x69, 0x78, 0x8D),
                 warning: Color32::from_rgb(0xF5, 0x9E, 0x0B),
                 success: Color32::from_rgb(0x22, 0xC5, 0x5E),
                 danger: Color32::from_rgb(0xEF, 0x44, 0x44),
                 is_dark: true,
+                is_retro: false,
             },
-            ThemeId::MidnightPurple => ThemePalette {
-                bg_canvas: Color32::from_rgb(0x0E, 0x0B, 0x1D),
-                bg_sidebar: Color32::from_rgb(0x0A, 0x08, 0x16),
-                bg_card: Color32::from_rgb(0x14, 0x10, 0x28),
-                bg_elevated: Color32::from_rgb(0x1B, 0x16, 0x34),
-                bg_row_hover: Color32::from_rgb(0x1D, 0x17, 0x38),
-                bg_row_selected: Color32::from_rgb(0x19, 0x1C, 0x3E),
-                border: Color32::from_rgb(0x28, 0x21, 0x48),
-                border_subtle: Color32::from_rgb(0x1F, 0x19, 0x3A),
-                accent: Color32::from_rgb(0x3B, 0x82, 0xF6),
-                accent_hover: Color32::from_rgb(0x60, 0xA5, 0xFA),
-                text_primary: Color32::from_rgb(0xF2, 0xF1, 0xFA),
-                text_secondary: Color32::from_rgb(0xA6, 0x9F, 0xC4),
-                text_muted: Color32::from_rgb(0x73, 0x6C, 0x94),
+            ThemeId::Amoled => ThemePalette {
+                bg_canvas: Color32::from_rgb(0x00, 0x00, 0x00),
+                bg_sidebar: Color32::from_rgb(0x03, 0x03, 0x04),
+                bg_card: Color32::from_rgb(0x0A, 0x0A, 0x0C),
+                bg_elevated: Color32::from_rgb(0x14, 0x14, 0x18),
+                bg_row_hover: Color32::from_rgb(0x18, 0x18, 0x1E),
+                bg_row_selected: Color32::from_rgb(0x10, 0x1E, 0x24),
+                border: Color32::from_rgb(0x22, 0x22, 0x28),
+                border_subtle: Color32::from_rgb(0x16, 0x16, 0x1B),
+                accent: Color32::from_rgb(0x00, 0x9B, 0x95),
+                accent_hover: Color32::from_rgb(0x28, 0xB8, 0xB2),
+                text_primary: Color32::from_rgb(0xF3, 0xF4, 0xF6),
+                text_secondary: Color32::from_rgb(0x9E, 0xA3, 0xAE),
+                text_muted: Color32::from_rgb(0x66, 0x6B, 0x76),
                 warning: Color32::from_rgb(0xF5, 0x9E, 0x0B),
                 success: Color32::from_rgb(0x22, 0xC5, 0x5E),
                 danger: Color32::from_rgb(0xEF, 0x44, 0x44),
                 is_dark: true,
+                is_retro: false,
             },
-            ThemeId::ObsidianDark => ThemePalette {
-                bg_canvas: Color32::from_rgb(0x10, 0x11, 0x14),
-                bg_sidebar: Color32::from_rgb(0x0C, 0x0D, 0x10),
-                bg_card: Color32::from_rgb(0x16, 0x18, 0x1D),
-                bg_elevated: Color32::from_rgb(0x1D, 0x20, 0x27),
-                bg_row_hover: Color32::from_rgb(0x1F, 0x22, 0x2A),
-                bg_row_selected: Color32::from_rgb(0x18, 0x22, 0x32),
-                border: Color32::from_rgb(0x27, 0x2B, 0x34),
-                border_subtle: Color32::from_rgb(0x1F, 0x22, 0x2A),
-                accent: Color32::from_rgb(0x3B, 0x82, 0xF6),
-                accent_hover: Color32::from_rgb(0x60, 0xA5, 0xFA),
-                text_primary: Color32::from_rgb(0xF1, 0xF5, 0xF9),
-                text_secondary: Color32::from_rgb(0x9C, 0xA3, 0xAF),
-                text_muted: Color32::from_rgb(0x6B, 0x72, 0x80),
-                warning: Color32::from_rgb(0xF5, 0x9E, 0x0B),
-                success: Color32::from_rgb(0x22, 0xC5, 0x5E),
-                danger: Color32::from_rgb(0xEF, 0x44, 0x44),
-                is_dark: true,
-            },
-            ThemeId::EmeraldNight => ThemePalette {
-                bg_canvas: Color32::from_rgb(0x0A, 0x13, 0x12),
-                bg_sidebar: Color32::from_rgb(0x07, 0x0E, 0x0D),
-                bg_card: Color32::from_rgb(0x10, 0x1D, 0x1B),
-                bg_elevated: Color32::from_rgb(0x16, 0x27, 0x24),
-                bg_row_hover: Color32::from_rgb(0x17, 0x2A, 0x27),
-                bg_row_selected: Color32::from_rgb(0x12, 0x2D, 0x26),
-                border: Color32::from_rgb(0x1E, 0x36, 0x31),
-                border_subtle: Color32::from_rgb(0x17, 0x2A, 0x26),
-                accent: Color32::from_rgb(0x10, 0xB9, 0x81),
-                accent_hover: Color32::from_rgb(0x34, 0xD3, 0x99),
-                text_primary: Color32::from_rgb(0xEC, 0xFD, 0xF5),
-                text_secondary: Color32::from_rgb(0x8E, 0xB2, 0xA7),
-                text_muted: Color32::from_rgb(0x5E, 0x82, 0x77),
+            ThemeId::Emerald => ThemePalette {
+                bg_canvas: Color32::from_rgb(0x0B, 0x15, 0x13),
+                bg_sidebar: Color32::from_rgb(0x08, 0x10, 0x0E),
+                bg_card: Color32::from_rgb(0x11, 0x20, 0x1D),
+                bg_elevated: Color32::from_rgb(0x17, 0x2B, 0x27),
+                bg_row_hover: Color32::from_rgb(0x1A, 0x30, 0x2B),
+                bg_row_selected: Color32::from_rgb(0x14, 0x33, 0x2A),
+                border: Color32::from_rgb(0x22, 0x3D, 0x36),
+                border_subtle: Color32::from_rgb(0x18, 0x2D, 0x28),
+                accent: Color32::from_rgb(0x00, 0x9B, 0x95),
+                accent_hover: Color32::from_rgb(0x2A, 0xBF, 0xB8),
+                text_primary: Color32::from_rgb(0xEB, 0xFA, 0xF5),
+                text_secondary: Color32::from_rgb(0x90, 0xB5, 0xAA),
+                text_muted: Color32::from_rgb(0x5F, 0x84, 0x79),
                 warning: Color32::from_rgb(0xF5, 0x9E, 0x0B),
                 success: Color32::from_rgb(0x34, 0xD3, 0x99),
                 danger: Color32::from_rgb(0xF8, 0x71, 0x71),
                 is_dark: true,
+                is_retro: false,
             },
-            ThemeId::CleanLight => ThemePalette {
-                bg_canvas: Color32::from_rgb(0xF4, 0xF6, 0xFA),
-                bg_sidebar: Color32::from_rgb(0xFB, 0xFC, 0xFE),
-                bg_card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                bg_elevated: Color32::from_rgb(0xF1, 0xF5, 0xF9),
-                bg_row_hover: Color32::from_rgb(0xF1, 0xF5, 0xFB),
-                bg_row_selected: Color32::from_rgb(0xE8, 0xF2, 0xFE),
-                border: Color32::from_rgb(0xDC, 0xE3, 0xEE),
-                border_subtle: Color32::from_rgb(0xEA, 0xEF, 0xF6),
-                accent: Color32::from_rgb(0x02, 0x84, 0xC7),
-                accent_hover: Color32::from_rgb(0x03, 0x69, 0xA1),
-                text_primary: Color32::from_rgb(0x0F, 0x17, 0x2A),
-                text_secondary: Color32::from_rgb(0x47, 0x55, 0x69),
-                text_muted: Color32::from_rgb(0x64, 0x74, 0x8B),
-                warning: Color32::from_rgb(0xD9, 0x77, 0x06),
-                success: Color32::from_rgb(0x16, 0xA3, 0x4A),
-                danger: Color32::from_rgb(0xDC, 0x26, 0x26),
+            ThemeId::Gray => ThemePalette {
+                bg_canvas: Color32::from_rgb(0x20, 0x22, 0x25),
+                bg_sidebar: Color32::from_rgb(0x1B, 0x1D, 0x20),
+                bg_card: Color32::from_rgb(0x28, 0x2B, 0x30),
+                bg_elevated: Color32::from_rgb(0x32, 0x36, 0x3C),
+                bg_row_hover: Color32::from_rgb(0x36, 0x3A, 0x41),
+                bg_row_selected: Color32::from_rgb(0x2C, 0x37, 0x44),
+                border: Color32::from_rgb(0x3E, 0x43, 0x4B),
+                border_subtle: Color32::from_rgb(0x31, 0x35, 0x3C),
+                accent: Color32::from_rgb(0x58, 0x81, 0xAF),
+                accent_hover: Color32::from_rgb(0x74, 0x9D, 0xCA),
+                text_primary: Color32::from_rgb(0xEE, 0xF0, 0xF3),
+                text_secondary: Color32::from_rgb(0xAD, 0xB3, 0xBC),
+                text_muted: Color32::from_rgb(0x7E, 0x86, 0x91),
+                warning: Color32::from_rgb(0xF5, 0x9E, 0x0B),
+                success: Color32::from_rgb(0x34, 0xC7, 0x59),
+                danger: Color32::from_rgb(0xEF, 0x53, 0x50),
+                is_dark: true,
+                is_retro: false,
+            },
+            ThemeId::Obsidian => ThemePalette {
+                bg_canvas: Color32::from_rgb(0x0D, 0x0D, 0x12),
+                bg_sidebar: Color32::from_rgb(0x09, 0x09, 0x0D),
+                bg_card: Color32::from_rgb(0x13, 0x14, 0x1B),
+                bg_elevated: Color32::from_rgb(0x1B, 0x1C, 0x26),
+                bg_row_hover: Color32::from_rgb(0x1E, 0x20, 0x2C),
+                bg_row_selected: Color32::from_rgb(0x19, 0x22, 0x35),
+                border: Color32::from_rgb(0x28, 0x2A, 0x38),
+                border_subtle: Color32::from_rgb(0x1E, 0x20, 0x2C),
+                accent: Color32::from_rgb(0xF5, 0x6D, 0x57),
+                accent_hover: Color32::from_rgb(0xFA, 0x8B, 0x77),
+                text_primary: Color32::from_rgb(0xF1, 0xF3, 0xF8),
+                text_secondary: Color32::from_rgb(0x9E, 0xA2, 0xB4),
+                text_muted: Color32::from_rgb(0x6D, 0x72, 0x86),
+                warning: Color32::from_rgb(0xF5, 0x9E, 0x0B),
+                success: Color32::from_rgb(0x22, 0xC5, 0x5E),
+                danger: Color32::from_rgb(0xEF, 0x44, 0x44),
+                is_dark: true,
+                is_retro: false,
+            },
+            ThemeId::Light => ThemePalette {
+                // Soft matte light gray — comfortable on eyes, never blinding pure white
+                bg_canvas: Color32::from_rgb(0xE4, 0xE7, 0xEC),
+                bg_sidebar: Color32::from_rgb(0xDC, 0xE0, 0xE7),
+                bg_card: Color32::from_rgb(0xED, 0xF0, 0xF4),
+                bg_elevated: Color32::from_rgb(0xDF, 0xE3, 0xEA),
+                bg_row_hover: Color32::from_rgb(0xD6, 0xDC, 0xE5),
+                bg_row_selected: Color32::from_rgb(0xCE, 0xDA, 0xEA),
+                border: Color32::from_rgb(0xC4, 0xCB, 0xD6),
+                border_subtle: Color32::from_rgb(0xD1, 0xD7, 0xE0),
+                accent: Color32::from_rgb(0x58, 0x81, 0xAF),
+                accent_hover: Color32::from_rgb(0x42, 0x6A, 0x96),
+                text_primary: Color32::from_rgb(0x1A, 0x22, 0x30),
+                text_secondary: Color32::from_rgb(0x44, 0x51, 0x64),
+                text_muted: Color32::from_rgb(0x64, 0x71, 0x84),
+                warning: Color32::from_rgb(0xB4, 0x53, 0x09),
+                success: Color32::from_rgb(0x15, 0x80, 0x3D),
+                danger: Color32::from_rgb(0xB9, 0x1C, 0x1C),
                 is_dark: false,
+                is_retro: false,
+            },
+            ThemeId::Retro => ThemePalette {
+                // Classic Windows 98 battleship gray & navy palette
+                bg_canvas: Color32::from_rgb(0xC0, 0xC0, 0xC0),
+                bg_sidebar: Color32::from_rgb(0xB8, 0xB8, 0xB8),
+                bg_card: Color32::from_rgb(0xD4, 0xD0, 0xC8),
+                bg_elevated: Color32::from_rgb(0xE0, 0xDD, 0xD5),
+                bg_row_hover: Color32::from_rgb(0xC8, 0xC4, 0xBC),
+                bg_row_selected: Color32::from_rgb(0xB4, 0xC2, 0xD8),
+                border: Color32::from_rgb(0x80, 0x80, 0x80),
+                border_subtle: Color32::from_rgb(0x9A, 0x9A, 0x9A),
+                accent: Color32::from_rgb(0x00, 0x00, 0x80),
+                accent_hover: Color32::from_rgb(0x10, 0x84, 0xD0),
+                text_primary: Color32::from_rgb(0x00, 0x00, 0x00),
+                text_secondary: Color32::from_rgb(0x22, 0x22, 0x22),
+                text_muted: Color32::from_rgb(0x55, 0x55, 0x55),
+                warning: Color32::from_rgb(0xB8, 0x5A, 0x00),
+                success: Color32::from_rgb(0x00, 0x6E, 0x00),
+                danger: Color32::from_rgb(0xAA, 0x00, 0x00),
+                is_dark: false,
+                is_retro: true,
             },
         }
+    }
+
+    pub fn palette_with_accent(self, accent: Option<AccentColor>) -> ThemePalette {
+        let mut p = self.palette();
+        if let Some(ac) = accent {
+            let c = ac.color();
+            p.accent = c;
+            p.accent_hover = if p.is_dark {
+                lerp_color(c, Color32::WHITE, 0.20)
+            } else {
+                lerp_color(c, Color32::BLACK, 0.16)
+            };
+            let tint = if p.is_dark { 0.22 } else { 0.18 };
+            p.bg_row_selected = lerp_color(p.bg_card, c, tint);
+        }
+        p
     }
 }
 
@@ -184,9 +311,23 @@ pub struct ThemePalette {
     pub success: Color32,
     pub danger: Color32,
     pub is_dark: bool,
+    pub is_retro: bool,
 }
 
 impl ThemePalette {
+    /// Returns high-contrast foreground color (dark slate or white) for text rendered on `self.accent`.
+    pub fn accent_fg(&self) -> Color32 {
+        let r = self.accent.r() as f32 / 255.0;
+        let g = self.accent.g() as f32 / 255.0;
+        let b = self.accent.b() as f32 / 255.0;
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if lum > 0.62 {
+            Color32::from_rgb(0x0E, 0x14, 0x18)
+        } else {
+            Color32::WHITE
+        }
+    }
+
     pub fn apply_to_ctx(&self, ctx: &egui::Context) {
         let mut visuals = if self.is_dark {
             egui::Visuals::dark()
@@ -194,11 +335,28 @@ impl ThemePalette {
             egui::Visuals::light()
         };
 
+        let win_r = if self.is_retro {
+            CornerRadius::same(2)
+        } else {
+            CornerRadius::same(12)
+        };
+        let menu_r = if self.is_retro {
+            CornerRadius::same(1)
+        } else {
+            CornerRadius::same(8)
+        };
+        let r = if self.is_retro {
+            CornerRadius::same(1)
+        } else {
+            CornerRadius::same(7)
+        };
+        let fg_on_accent = self.accent_fg();
+
         visuals.panel_fill = self.bg_canvas;
         visuals.window_fill = self.bg_card;
         visuals.window_stroke = Stroke::new(1.0_f32, self.border);
-        visuals.window_corner_radius = CornerRadius::same(12);
-        visuals.menu_corner_radius = CornerRadius::same(8);
+        visuals.window_corner_radius = win_r;
+        visuals.menu_corner_radius = menu_r;
         visuals.faint_bg_color = self.bg_row_hover;
         visuals.extreme_bg_color = self.bg_canvas;
         visuals.override_text_color = Some(self.text_primary);
@@ -207,9 +365,7 @@ impl ThemePalette {
         visuals.error_fg_color = self.danger;
 
         visuals.selection.bg_fill = self.accent;
-        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
-
-        let r = CornerRadius::same(7);
+        visuals.selection.stroke = Stroke::new(1.0_f32, fg_on_accent);
 
         visuals.widgets.noninteractive.bg_fill = self.bg_card;
         visuals.widgets.noninteractive.weak_bg_fill = self.bg_card;
@@ -232,7 +388,7 @@ impl ThemePalette {
         visuals.widgets.active.bg_fill = self.accent;
         visuals.widgets.active.weak_bg_fill = self.accent;
         visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, self.accent_hover);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, fg_on_accent);
         visuals.widgets.active.corner_radius = r;
 
         visuals.widgets.open.bg_fill = self.bg_row_hover;
@@ -250,4 +406,10 @@ impl ThemePalette {
             style.spacing.scroll.floating = true;
         });
     }
+}
+
+pub fn apply_animation_pref(ctx: &egui::Context, reduced_motion: bool) {
+    ctx.style_mut(|style| {
+        style.animation_time = if reduced_motion { 0.0 } else { 0.14 };
+    });
 }

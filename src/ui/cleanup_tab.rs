@@ -6,7 +6,9 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, Rect, RichText, Stroke, 
 use crate::i18n::{format_bytes_lang, tr, Language};
 use crate::theme::{font_bold, font_regular, font_semibold, lerp_color, ThemePalette};
 use crate::tweaks::cleanup::open_folder_in_explorer;
-use crate::tweaks::{CleanupSection, RiskLevel, Tweak, TweakCategory, TweakMetadata, TweakStatus};
+use crate::tweaks::{
+    CleanupPreset, CleanupSection, RiskLevel, Tweak, TweakCategory, TweakMetadata, TweakStatus,
+};
 use crate::ui::{icons, layout_single_line_ellipsis, HoverInfo, TrixApp};
 
 const PURPLE_ALL_SELECT: Color32 = Color32::from_rgb(155, 89, 255);
@@ -79,6 +81,217 @@ fn is_meta_visible(app: &TrixApp, meta: &TweakMetadata, query: &str) -> bool {
         meta.description_en,
         &p,
     )
+}
+
+fn risk_sort_rank(risk: RiskLevel) -> u8 {
+    match risk {
+        RiskLevel::Safe => 0,
+        RiskLevel::Caution => 1,
+        RiskLevel::Danger => 2,
+    }
+}
+
+fn cleanable_sort_bytes_and_count(app: &TrixApp, id: &'static str) -> (u64, usize) {
+    match app.statuses.get(id) {
+        Some(TweakStatus::Cleanable { bytes, files }) => (*bytes, *files),
+        Some(TweakStatus::ShortcutsCleanable { bytes, count, .. })
+        | Some(TweakStatus::RegistryCleanable { bytes, count, .. }) => (*bytes, *count),
+        Some(TweakStatus::SystemAction(_)) => (0, 1),
+        _ => (0, 0),
+    }
+}
+
+fn sort_section_ids(app: &TrixApp, ids: &mut [&'static str]) {
+    let order_pos: std::collections::HashMap<&'static str, usize> = app
+        .ordered_tweak_ids()
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, id)| (id, i))
+        .collect();
+    ids.sort_by_key(|&id| {
+        let (bytes, count) = cleanable_sort_bytes_and_count(app, id);
+        let risk = app
+            .meta_cache
+            .get(id)
+            .map(|m| risk_sort_rank(m.risk))
+            .unwrap_or(9);
+        let pos = order_pos.get(id).copied().unwrap_or(usize::MAX);
+        (
+            std::cmp::Reverse(bytes),
+            std::cmp::Reverse(count),
+            risk,
+            pos,
+        )
+    });
+}
+
+fn render_preset_pills(
+    app: &mut TrixApp,
+    ui: &mut egui::Ui,
+    rect: Rect,
+    palette: ThemePalette,
+    lang: Language,
+    next_hovered: &mut Option<HoverInfo>,
+) {
+    let r = CornerRadius::same(8);
+    ui.painter().rect_filled(rect, r, palette.bg_card);
+    ui.painter().rect_stroke(
+        rect,
+        r,
+        Stroke::new(1.0_f32, palette.border),
+        StrokeKind::Inside,
+    );
+
+    let presets = [
+        (
+            CleanupPreset::Safe,
+            tr(lang, "Безопасный", "Safe"),
+            palette.accent,
+        ),
+        (
+            CleanupPreset::Standard,
+            tr(lang, "Стандартный", "Standard"),
+            palette.accent,
+        ),
+        (
+            CleanupPreset::Aggressive,
+            tr(lang, "Агрессивный", "Aggressive"),
+            PURPLE_ALL_SELECT,
+        ),
+    ];
+
+    let can_click = !app.is_applying;
+    let inner = rect.shrink(2.0);
+    let seg_w = inner.width() / 3.0;
+    for (idx, (preset, label, active_col)) in presets.iter().enumerate() {
+        let seg_rect = Rect::from_min_max(
+            egui::pos2(inner.left() + seg_w * idx as f32, inner.top()),
+            egui::pos2(
+                if idx == 2 {
+                    inner.right()
+                } else {
+                    inner.left() + seg_w * (idx + 1) as f32
+                },
+                inner.bottom(),
+            ),
+        );
+        let is_active = app.active_cleanup_preset == Some(*preset);
+        let resp = ui.interact(
+            seg_rect,
+            ui.make_persistent_id(("cleanup_preset_btn", idx)),
+            if can_click {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        let resp = if can_click {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            resp
+        };
+        let hov_t = ui.ctx().animate_bool_with_time(
+            ui.make_persistent_id(("cleanup_preset_hov", idx)),
+            can_click && resp.hovered(),
+            0.10,
+        );
+        if is_active {
+            ui.painter()
+                .rect_filled(seg_rect, CornerRadius::same(6), *active_col);
+        } else if hov_t > 0.01 {
+            ui.painter().rect_filled(
+                seg_rect,
+                CornerRadius::same(6),
+                lerp_color(Color32::TRANSPARENT, palette.bg_row_hover, hov_t),
+            );
+        }
+        let text_col = if is_active {
+            if *preset == CleanupPreset::Aggressive {
+                Color32::WHITE
+            } else {
+                palette.accent_fg()
+            }
+        } else if can_click {
+            lerp_color(palette.text_secondary, palette.text_primary, hov_t)
+        } else {
+            palette.text_muted
+        };
+        let galley = layout_single_line_ellipsis(
+            ui.painter(),
+            label,
+            font_semibold(12.0),
+            text_col,
+            seg_rect.width() - 8.0,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                seg_rect.center().x - galley.size().x * 0.5,
+                seg_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_col,
+        );
+
+        if resp.hovered() {
+            let est_bytes = app.cleanup_preset_bytes(*preset);
+            let est_s = format_bytes_lang(est_bytes, lang);
+            let (title, desc, warn, risk) = match preset {
+                CleanupPreset::Safe => (
+                    tr(lang, "Пресет: Безопасный", "Preset: Safe"),
+                    tr(
+                        lang,
+                        "Отмечает проверенный базовый набор (Temp, кэш обновлений, шейдеры, базовые кэши браузеров и программ, DNS). Без риска для входов, проектов и системы.",
+                        "Selects the proven baseline set (Temp, update cache, shaders, basic browser/app caches, DNS). Zero risk to logins, projects, or Windows.",
+                    ),
+                    None,
+                    RiskLevel::Safe,
+                ),
+                CleanupPreset::Standard => (
+                    tr(lang, "Пресет: Стандартный", "Preset: Standard"),
+                    tr(
+                        lang,
+                        "Включает всё из «Безопасного» плюс глубокие безопасные цели Winapp2 и Winsys (ServiceProfiles Temp, NVIDIA App ota-artifacts, Developer Tools, CentBrowser, мультимедиа, Adobe, игры и логи).",
+                        "Includes everything in Safe plus deep safe Winapp2/Winsys targets (ServiceProfiles Temp, NVIDIA App ota-artifacts, Developer Tools, CentBrowser, multimedia, Adobe, games, and logs).",
+                    ),
+                    Some(tr(
+                        lang,
+                        "Опасные и осторожные пункты (Package Cache, точки восстановления, Корзина, веса ИИ-моделей) НЕ выбираются.",
+                        "Caution and high-risk items (Package Cache, Restore Points, Recycle Bin, AI weights) are NOT selected.",
+                    )),
+                    RiskLevel::Safe,
+                ),
+                CleanupPreset::Aggressive => (
+                    tr(lang, "Пресет: Агрессивный", "Preset: Aggressive"),
+                    tr(
+                        lang,
+                        "Отмечает ВСЕ доступные пункты чистки, включая осторожные (Корзина, Prefetch, WinSxS, реестр, кэш ИИ-моделей) и высокий риск (Package Cache, Windows.old, точки восстановления).",
+                        "Selects ALL available cleanup items including caution (Recycle Bin, Prefetch, WinSxS, registry, AI weights) and high-risk items (Package Cache, Windows.old, Restore Points).",
+                    ),
+                    Some(tr(
+                        lang,
+                        "Перед применением красных пунктов обязательно появится окно подтверждения.",
+                        "High-risk items always ask for confirmation before running.",
+                    )),
+                    RiskLevel::Danger,
+                ),
+            };
+            let detail = match lang {
+                Language::Ru => format!("Оценка по текущему скану: ~{est_s}"),
+                Language::En => format!("Estimated from current scan: ~{est_s}"),
+            };
+            *next_hovered = Some(HoverInfo {
+                title: title.to_string(),
+                description: desc.to_string(),
+                warning: warn.map(str::to_string),
+                risk,
+                detail: Some(detail),
+            });
+        }
+        if can_click && resp.clicked() {
+            app.apply_cleanup_preset(*preset);
+        }
+    }
 }
 
 fn section_bytes(app: &TrixApp, ids: &[&'static str]) -> u64 {
@@ -371,6 +584,7 @@ fn render_cleanup_section_card(
                 });
             }
             if select_all_enabled && sa_resp.secondary_clicked() {
+                app.active_cleanup_preset = None;
                 if is_purple {
                     for id in all_selectable_ids {
                         app.selected.remove(id);
@@ -381,6 +595,7 @@ fn render_cleanup_section_card(
                     }
                 }
             } else if select_all_enabled && sa_resp.clicked() {
+                app.active_cleanup_preset = None;
                 if is_purple || is_blue {
                     for id in all_selectable_ids {
                         app.selected.remove(id);
@@ -571,6 +786,90 @@ fn render_cleanup_row(
             lang,
             "HKCR: ассоциации файлов (shell\\open\\command)",
             "HKCR: file associations (shell\\open\\command)",
+        )
+        .to_string()
+    } else if id == "reg_explorer_app_mru" {
+        tr(
+            lang,
+            "HKCU: RunMRU, TypedPaths, WordWheelQuery, 7-Zip, WinRAR, Direct3D, RegEdit",
+            "HKCU: RunMRU, TypedPaths, WordWheelQuery, 7-Zip, WinRAR, Direct3D, RegEdit",
+        )
+        .to_string()
+    } else if id == "reg_fonts_sounds_shellex" {
+        tr(
+            lang,
+            "HKLM/HKCU: Fonts, AppEvents (.wav), ShellEx ContextMenuHandlers",
+            "HKLM/HKCU: Fonts, AppEvents (.wav), ShellEx ContextMenuHandlers",
+        )
+        .to_string()
+    } else if id == "winapp_vs_packages" {
+        tr(
+            lang,
+            "C:\\ProgramData\\Microsoft\\VisualStudio\\Packages",
+            "C:\\ProgramData\\Microsoft\\VisualStudio\\Packages",
+        )
+        .to_string()
+    } else if id == "winapp_windows_storage_extra" {
+        tr(
+            lang,
+            "Winsys: System32\\LogFiles, USOShared, Diagnosis, FontCache, VolumeCaches",
+            "Winsys: System32\\LogFiles, USOShared, Diagnosis, FontCache, VolumeCaches",
+        )
+        .to_string()
+    } else if id == "winapp_windows_webcache" {
+        tr(
+            lang,
+            "Windows WebCache, CryptnetUrlCache, Edge WebView2",
+            "Windows WebCache, CryptnetUrlCache, Edge WebView2",
+        )
+        .to_string()
+    } else if id == "winapp_dev_tools" {
+        tr(
+            lang,
+            "Gradle, npm/Yarn/pnpm, Cargo, pip/uv, NuGet, VS, JetBrains, Go",
+            "Gradle, npm/Yarn/pnpm, Cargo, pip/uv, NuGet, VS, JetBrains, Go",
+        )
+        .to_string()
+    } else if id == "winapp_nvidia_amd_drivers" {
+        tr(
+            lang,
+            "NVIDIA App (ota-artifacts), Downloader, C:\\AMD, Intel",
+            "NVIDIA App (ota-artifacts), Downloader, C:\\AMD, Intel",
+        )
+        .to_string()
+    } else if id == "winapp_multimedia" {
+        tr(
+            lang,
+            "CapCut Cache/CEF, OBS, VLC, Topaz, DaVinci, Movavi, WMP",
+            "CapCut Cache/CEF, OBS, VLC, Topaz, DaVinci, Movavi, WMP",
+        )
+        .to_string()
+    } else if id == "winapp_adobe" {
+        tr(
+            lang,
+            "Media Cache, Peak Files, CameraRaw, Photoshop / UXP Logs",
+            "Media Cache, Peak Files, CameraRaw, Photoshop / UXP Logs",
+        )
+        .to_string()
+    } else if id == "winapp_games_extra" {
+        tr(
+            lang,
+            "Steam extra, EA, Ubisoft, GOG, Riot, Rockstar, Overwolf, UE",
+            "Steam extra, EA, Ubisoft, GOG, Riot, Rockstar, Overwolf, UE",
+        )
+        .to_string()
+    } else if id == "winapp_utilities" {
+        tr(
+            lang,
+            "Discord packages, UWP TempState, OneDrive, Office, Telegram, CEF",
+            "Discord packages, UWP TempState, OneDrive, Office, Telegram, CEF",
+        )
+        .to_string()
+    } else if id == "winapp_ai_models_cache" {
+        tr(
+            lang,
+            "~/.cache/clip, ~/.cache/torch (codex-runtimes защищён)",
+            "~/.cache/clip, ~/.cache/torch (codex-runtimes excluded)",
         )
         .to_string()
     } else {
@@ -1034,6 +1333,7 @@ fn render_cleanup_row(
     }
 
     if can_toggle && (left_resp.clicked() || right_resp.clicked()) {
+        app.active_cleanup_preset = None;
         if is_checked {
             app.selected.remove(id);
         } else {
@@ -1053,6 +1353,7 @@ pub fn render(
 
     // Partition tweak IDs by section using cached metadata (ZERO disk I/O per frame!)
     let mut system_all: Vec<&'static str> = Vec::new();
+    let mut internet_all: Vec<&'static str> = Vec::new();
     let mut apps_all: Vec<&'static str> = Vec::new();
     let mut registry_all: Vec<&'static str> = Vec::new();
     let mut disk_all: Vec<(&'static str, Arc<dyn Tweak>)> = Vec::new();
@@ -1066,6 +1367,7 @@ pub fn render(
         }
         match meta.section {
             CleanupSection::System => system_all.push(id),
+            CleanupSection::Internet => internet_all.push(id),
             CleanupSection::AppsAndBrowsers => apps_all.push(id),
             CleanupSection::Registry => registry_all.push(id),
             CleanupSection::DiskOptimization => {
@@ -1076,10 +1378,12 @@ pub fn render(
         }
     }
 
-    // Smart Scan totals across all detected cleanable items
+    // Scan totals across all detected cleanable items
     let mut total_found_bytes: u64 = 0;
     let mut safe_found_bytes: u64 = 0;
+    let mut standard_found_bytes: u64 = 0;
     let mut detected_apps_count: usize = 0;
+    let mut detected_internet_count: usize = 0;
     let mut total_registry_count: usize = 0;
     for (id, meta) in &app.meta_cache {
         if meta.category != TweakCategory::Cleanup {
@@ -1088,11 +1392,17 @@ pub fn render(
         match app.statuses.get(id) {
             Some(TweakStatus::Cleanable { bytes, .. }) => {
                 total_found_bytes = total_found_bytes.saturating_add(*bytes);
-                if meta.risk == RiskLevel::Safe {
+                if meta.min_preset == CleanupPreset::Safe {
                     safe_found_bytes = safe_found_bytes.saturating_add(*bytes);
+                }
+                if matches!(meta.min_preset, CleanupPreset::Safe | CleanupPreset::Standard) {
+                    standard_found_bytes = standard_found_bytes.saturating_add(*bytes);
                 }
                 if meta.section == CleanupSection::AppsAndBrowsers {
                     detected_apps_count += 1;
+                }
+                if meta.section == CleanupSection::Internet {
+                    detected_internet_count += 1;
                 }
             }
             Some(TweakStatus::ShortcutsCleanable { bytes, .. }) => {
@@ -1113,23 +1423,27 @@ pub fn render(
         .selected
         .iter()
         .filter_map(|id| match app.statuses.get(id) {
-            Some(TweakStatus::Cleanable { bytes, .. }) => Some(*bytes),
+            Some(TweakStatus::Cleanable { bytes, .. })
+            | Some(TweakStatus::ShortcutsCleanable { bytes, .. })
+            | Some(TweakStatus::RegistryCleanable { bytes, .. }) => Some(*bytes),
             _ => None,
         })
         .sum();
 
     let mut trigger_rescan = false;
 
-    // Clean Adamx-style Page Header (Title left + Smart Scan pill button right — ZERO overlap!)
+    // Clean Page Header: Title left + Preset segmented control + Scan button right (responsive wrap!)
+    let avail_w = ui.available_width();
+    let wrap_presets = avail_w < 540.0;
     let (hdr_rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(avail_w, 36.0), egui::Sense::hover());
 
     let scan_btn_w = if app.scan_progress.is_some() {
-        186.0
+        164.0
     } else {
-        136.0
+        96.0
     };
-    let scan_btn_h = 32.0;
+    let scan_btn_h = 30.0;
     let scan_btn_rect = Rect::from_min_size(
         egui::pos2(
             hdr_rect.right() - scan_btn_w,
@@ -1137,6 +1451,8 @@ pub fn render(
         ),
         egui::vec2(scan_btn_w, scan_btn_h),
     );
+
+    let preset_total_w = 294.0_f32.min((scan_btn_rect.left() - hdr_rect.left() - 120.0).max(240.0));
 
     ui.painter().text(
         egui::pos2(hdr_rect.left(), hdr_rect.center().y),
@@ -1146,7 +1462,18 @@ pub fn render(
         palette.text_primary,
     );
 
-    // Smart Scan button (fills with animated progress + sheen during scan, matching Apply button!)
+    if !wrap_presets {
+        let preset_rect = Rect::from_min_size(
+            egui::pos2(
+                scan_btn_rect.left() - 8.0 - preset_total_w,
+                hdr_rect.center().y - scan_btn_h * 0.5,
+            ),
+            egui::vec2(preset_total_w, scan_btn_h),
+        );
+        render_preset_pills(app, ui, preset_rect, palette, lang, next_hovered);
+    }
+
+    // Scan button (fills with animated progress + sheen during scan, matching Apply button!)
     let can_scan = !app.is_scanning && !app.is_applying;
     if let Some(progress) = app.scan_progress.clone() {
         let target_frac = progress.fraction().max(0.08_f32);
@@ -1195,12 +1522,13 @@ pub fn render(
             "{pct}% • {}",
             tr(lang, "Сканирую...", "Scanning...")
         );
+        let scan_fg = palette.accent_fg();
         let label_galley = layout_single_line_ellipsis(
             ui.painter(),
             &scan_label,
             font_semibold(12.0),
-            Color32::WHITE,
-            scan_btn_rect.width() - 16.0,
+            scan_fg,
+            scan_btn_rect.width() - 14.0,
         );
         ui.painter().galley(
             egui::pos2(
@@ -1208,7 +1536,7 @@ pub fn render(
                 scan_btn_rect.center().y - label_galley.size().y * 0.5,
             ),
             label_galley,
-            Color32::WHITE,
+            scan_fg,
         );
 
         let scan_hov = ui.interact(
@@ -1231,8 +1559,8 @@ pub fn render(
                 title: tr(lang, "Идёт сканирование", "Scanning in Progress").to_string(),
                 description: tr(
                     lang,
-                    "Программа анализирует системные папки, кэш браузеров/программ, ярлыки и реестр.",
-                    "Analyzing system folders, browser/app caches, shortcuts, and registry entries.",
+                    "Программа анализирует системные папки, Winapp2/Winsys, интернет-кэши, программы, ярлыки и реестр.",
+                    "Analyzing system folders, Winapp2/Winsys rules, browser caches, apps, shortcuts, and registry entries.",
                 )
                 .to_string(),
                 warning: None,
@@ -1280,26 +1608,33 @@ pub fn render(
         } else {
             palette.text_muted
         };
+        let scan_lbl = tr(lang, "Скан", "Scan");
+        let scan_galley = ui
+            .painter()
+            .layout_no_wrap(scan_lbl.to_owned(), font_semibold(12.5), scan_col);
+        let group_w = 14.0 + 7.0 + scan_galley.size().x;
+        let group_left = scan_btn_rect.center().x - group_w * 0.5;
         icons::paint_refresh_icon(
             ui.painter(),
-            egui::pos2(scan_btn_rect.left() + 18.0, scan_btn_rect.center().y),
-            14.0,
+            egui::pos2(group_left + 7.0, scan_btn_rect.center().y),
+            13.5,
             scan_col,
         );
-        ui.painter().text(
-            egui::pos2(scan_btn_rect.left() + 34.0, scan_btn_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            tr(lang, "Умный скан", "Smart Scan"),
-            font_semibold(12.5),
+        ui.painter().galley(
+            egui::pos2(
+                group_left + 21.0,
+                scan_btn_rect.center().y - scan_galley.size().y * 0.5,
+            ),
+            scan_galley,
             scan_col,
         );
         if scan_resp.hovered() {
             *next_hovered = Some(HoverInfo {
-                title: tr(lang, "Умный скан", "Smart Scan").to_string(),
+                title: tr(lang, "Скан", "Scan").to_string(),
                 description: tr(
                     lang,
-                    "Заново сканирует системные папки, кэш установленных программ, браузеров и локальные диски.",
-                    "Rescans system folders, installed app/browser caches, and local drives.",
+                    "Заново сканирует систему, базы Winapp2/Winsys, браузеры, игры, программы, реестр и локальные диски.",
+                    "Rescans system folders, Winapp2/Winsys rules, browsers, games, apps, registry, and local drives.",
                 )
                 .to_string(),
                 warning: None,
@@ -1312,26 +1647,36 @@ pub fn render(
         }
     }
 
+    if wrap_presets {
+        ui.add_space(6.0);
+        let (pr_rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().min(320.0), scan_btn_h),
+            egui::Sense::hover(),
+        );
+        render_preset_pills(app, ui, pr_rect, palette, lang, next_hovered);
+    }
+
     ui.add_space(4.0);
 
-    // Clean subtitle line right below header (guaranteed single-line ellipsis, never touches button!)
+    // Clean subtitle line right below header (guaranteed single-line ellipsis, never touches buttons!)
     let subtitle_text = if app.is_scanning {
         tr(
             lang,
-            "Анализ системы, браузеров и установленных программ...",
-            "Analyzing system, browsers, and installed apps...",
+            "Анализ системы, Winapp2/Winsys, браузеров и установленных программ...",
+            "Analyzing system, Winapp2/Winsys, browsers, and installed apps...",
         )
         .to_string()
     } else {
         let total_s = format_bytes_lang(total_found_bytes, lang);
         let safe_s = format_bytes_lang(safe_found_bytes, lang);
+        let std_s = format_bytes_lang(standard_found_bytes, lang);
         let mut s = match lang {
-            Language::Ru => {
-                format!("Найдено {total_s} • безопасно: {safe_s} • программ: {detected_apps_count}")
-            }
-            Language::En => {
-                format!("Found {total_s} • safe: {safe_s} • apps: {detected_apps_count}")
-            }
+            Language::Ru => format!(
+                "Найдено {total_s} • безопасно: {safe_s} • стандарт: {std_s} • сеть: {detected_internet_count} • программ: {detected_apps_count}"
+            ),
+            Language::En => format!(
+                "Found {total_s} • safe: {safe_s} • standard: {std_s} • internet: {detected_internet_count} • apps: {detected_apps_count}"
+            ),
         };
         if total_registry_count > 0 {
             match lang {
@@ -1374,8 +1719,8 @@ pub fn render(
 
     ui.add_space(14.0);
 
-    // Filter visible items per section
-    let visible_system: Vec<&'static str> = system_all
+    // Filter and deterministically sort visible items strictly by size descending
+    let mut visible_system: Vec<&'static str> = system_all
         .iter()
         .copied()
         .filter(|id| {
@@ -1385,8 +1730,9 @@ pub fn render(
                 .unwrap_or(false)
         })
         .collect();
+    sort_section_ids(app, &mut visible_system);
 
-    let visible_apps: Vec<&'static str> = apps_all
+    let mut visible_internet: Vec<&'static str> = internet_all
         .iter()
         .copied()
         .filter(|id| {
@@ -1396,8 +1742,9 @@ pub fn render(
                 .unwrap_or(false)
         })
         .collect();
+    sort_section_ids(app, &mut visible_internet);
 
-    let visible_registry: Vec<&'static str> = registry_all
+    let mut visible_apps: Vec<&'static str> = apps_all
         .iter()
         .copied()
         .filter(|id| {
@@ -1407,6 +1754,19 @@ pub fn render(
                 .unwrap_or(false)
         })
         .collect();
+    sort_section_ids(app, &mut visible_apps);
+
+    let mut visible_registry: Vec<&'static str> = registry_all
+        .iter()
+        .copied()
+        .filter(|id| {
+            app.meta_cache
+                .get(id)
+                .map(|m| is_meta_visible(app, m, &query))
+                .unwrap_or(false)
+        })
+        .collect();
+    sort_section_ids(app, &mut visible_registry);
 
     let mut open_folder_target: Option<PathBuf> = None;
     let mut quick_clean_target: Option<&'static str> = None;
@@ -1445,13 +1805,13 @@ pub fn render(
 
             ui.add_space(14.0);
 
-            // Card 2: Smart App & Browser Scan
-            let mut apps_open = app.apps_card_open;
-            let apps_empty_note = if app.is_scanning {
+            // Card 2: Internet & Browsers
+            let mut net_open = app.internet_card_open;
+            let net_empty_note = if app.is_scanning {
                 tr(
                     lang,
-                    "Поиск установленных программ и браузеров...",
-                    "Detecting installed apps and browsers...",
+                    "Поиск браузеров и сетевых кэшей...",
+                    "Detecting browsers and network caches...",
                 )
             } else if !query.is_empty() {
                 tr(
@@ -1462,8 +1822,50 @@ pub fn render(
             } else {
                 tr(
                     lang,
-                    "Установленные поддерживаемые программы с кэшем не найдены.",
-                    "No supported installed apps with cache found.",
+                    "Поддерживаемые браузеры и интернет-кэши не найдены.",
+                    "No supported browsers or internet caches found.",
+                )
+            };
+            render_cleanup_section_card(
+                app,
+                ui,
+                palette,
+                lang,
+                "internet",
+                tr(lang, "Интернет", "Internet"),
+                net_empty_note,
+                true,
+                &mut net_open,
+                &internet_all,
+                &visible_internet,
+                &mut open_folder_target,
+                &mut quick_clean_target,
+                &mut inspect_reg_target,
+                next_hovered,
+            );
+            app.internet_card_open = net_open;
+
+            ui.add_space(14.0);
+
+            // Card 3: Apps & Games (renamed from Smart App & Browser Scan)
+            let mut apps_open = app.apps_card_open;
+            let apps_empty_note = if app.is_scanning {
+                tr(
+                    lang,
+                    "Поиск установленных программ, игр и утилит...",
+                    "Detecting installed apps, games, and utilities...",
+                )
+            } else if !query.is_empty() {
+                tr(
+                    lang,
+                    "Ничего не найдено по вашему запросу.",
+                    "No matching items found.",
+                )
+            } else {
+                tr(
+                    lang,
+                    "Установленные поддерживаемые программы и игры с кэшем не найдены.",
+                    "No supported installed apps or games with cache found.",
                 )
             };
             render_cleanup_section_card(
@@ -1472,11 +1874,7 @@ pub fn render(
                 palette,
                 lang,
                 "apps",
-                tr(
-                    lang,
-                    "Умный скан программ и браузеров",
-                    "Smart App & Browser Scan",
-                ),
+                tr(lang, "Приложения и игры", "Apps & Games"),
                 apps_empty_note,
                 true,
                 &mut apps_open,
@@ -1642,6 +2040,7 @@ pub fn render(
                             });
                         }
                         if reg_sa_enabled && reg_sa_resp.secondary_clicked() {
+                            app.active_cleanup_preset = None;
                             if reg_is_purple {
                                 for id in reg_all_ids {
                                     app.selected.remove(id);
@@ -1652,6 +2051,7 @@ pub fn render(
                                 }
                             }
                         } else if reg_sa_enabled && reg_sa_resp.clicked() {
+                            app.active_cleanup_preset = None;
                             if reg_is_purple || reg_is_blue {
                                 for id in reg_all_ids {
                                     app.selected.remove(id);
@@ -1681,7 +2081,7 @@ pub fn render(
                             palette.text_muted,
                         );
 
-                        let title_text = tr(lang, "Чистка реестра", "Registry Cleanup");
+                        let title_text = tr(lang, "Реестр", "Registry");
                         let title_galley = ui.painter().layout_no_wrap(
                             title_text.to_owned(),
                             font_semibold(13.5),

@@ -1,12 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod disk_analyzer;
 mod i18n;
 mod storage;
 mod theme;
 mod tweaks;
 mod ui;
 mod uninstaller;
+mod updater;
 
 use std::fs;
 use std::sync::Arc;
@@ -88,6 +90,7 @@ fn load_app_icon() -> Arc<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
+    updater::cleanup_old_exe_after_update();
     let options = eframe::NativeOptions {
         vsync: true,
         viewport: egui::ViewportBuilder::default()

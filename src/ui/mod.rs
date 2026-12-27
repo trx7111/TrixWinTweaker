@@ -1,4 +1,5 @@
 pub mod cleanup_tab;
+pub mod disk_analyzer_tab;
 pub mod icons;
 pub mod settings_modal;
 pub mod uninstaller_tab;
@@ -12,8 +13,16 @@ use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{self, Color32, CornerRadius, Margin, Rect, RichText, Stroke, StrokeKind};
 
 use crate::config::AppConfig;
+use crate::disk_analyzer::{DiskAnalyzerController, ScanTarget};
 use crate::i18n::{format_bytes_lang, tr, Language};
-use crate::theme::{font_bold, font_regular, font_semibold, lerp_color, ThemeId, ThemePalette};
+use crate::theme::{
+    apply_animation_pref, font_bold, font_regular, font_semibold, lerp_color, AccentColor, ThemeId,
+    ThemePalette,
+};
+use crate::updater::{
+    check_latest_release, download_and_install_update, ReleaseInfo, UpdateCheckResult,
+    UpdateUiState, CURRENT_VERSION,
+};
 use crate::tweaks::cleanup::{is_running_as_admin, list_fixed_drives, optimize_drive, DriveInfo};
 use crate::tweaks::registry_cleanup::{
     apply_registry_tweak_filtered, backup_registry_batch_filtered, kind_for_tweak_id,
@@ -23,13 +32,13 @@ use crate::tweaks::shortcuts::{
     apply_broken_shortcuts_filtered, scan_broken_shortcuts, BrokenShortcut, BROKEN_SHORTCUTS_ID,
 };
 use crate::tweaks::{
-    all_tweaks, missing_dependencies, ApplyReport, CleanupSection, InspectItem, RiskLevel, Tweak,
-    TweakCategory, TweakMetadata, TweakStatus,
+    all_tweaks, missing_dependencies, ApplyReport, CleanupPreset, CleanupSection, InspectItem,
+    RiskLevel, Tweak, TweakCategory, TweakMetadata, TweakStatus,
 };
 use crate::ui::uninstaller_tab::{AppSortCol, AppViewMode, TracesModalState};
 use crate::uninstaller::{
     build_uninstall_command, detect_uninstall_cancelled, execute_trace_cleanup,
-    extract_app_icon_rgba, remove_deferred_leftover, run_uninstall_command_reliable,
+    extract_app_icon_rgba, remove_deferred_leftover, run_uninstall_command_reliable_opts,
     save_deferred_leftover, scan_app_traces, scan_installed_apps, AppTracesReport, InstalledApp,
     TraceCleanupReport, TraceItem,
 };
@@ -224,6 +233,107 @@ pub fn layout_single_line_ellipsis(
     painter.layout_job(job)
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct UninstallBatchStats {
+    pub active: bool,
+    pub fast_mode: bool,
+    pub removed_apps: usize,
+    pub deferred_apps: usize,
+    pub cancelled_apps: usize,
+    pub failed_apps: usize,
+    pub reg_deleted: usize,
+    pub files_recycled: usize,
+    pub reboot_scheduled: usize,
+    pub services_removed: usize,
+    pub tasks_removed: usize,
+    pub freed_bytes: u64,
+    pub backup_saved: bool,
+}
+
+fn format_uninstall_batch_summary(lang: Language, stats: &UninstallBatchStats) -> (bool, String) {
+    let mut parts: Vec<String> = Vec::new();
+    let freed = format_bytes_lang(stats.freed_bytes, lang);
+
+    if stats.removed_apps > 0 {
+        parts.push(match lang {
+            Language::Ru => format!("Удалено программ: {}", stats.removed_apps),
+            Language::En => format!("Uninstalled apps: {}", stats.removed_apps),
+        });
+    }
+
+    let total_cleaned = stats.reg_deleted
+        + stats.files_recycled
+        + stats.services_removed
+        + stats.tasks_removed
+        + stats.reboot_scheduled;
+    if total_cleaned > 0 {
+        let mut clean_s = match lang {
+            Language::Ru => format!(
+                "Следы очищены: реестр — {}, в Корзину — {} ({freed})",
+                stats.reg_deleted, stats.files_recycled
+            ),
+            Language::En => format!(
+                "Traces cleaned: registry — {}, recycled — {} ({freed})",
+                stats.reg_deleted, stats.files_recycled
+            ),
+        };
+        if stats.services_removed > 0 || stats.tasks_removed > 0 {
+            clean_s.push_str(&match lang {
+                Language::Ru => format!(
+                    ", служб — {}, задач — {}",
+                    stats.services_removed, stats.tasks_removed
+                ),
+                Language::En => format!(
+                    ", services — {}, tasks — {}",
+                    stats.services_removed, stats.tasks_removed
+                ),
+            });
+        }
+        if stats.reboot_scheduled > 0 {
+            clean_s.push_str(&match lang {
+                Language::Ru => format!(", на перезагрузку — {}", stats.reboot_scheduled),
+                Language::En => format!(", scheduled on reboot — {}", stats.reboot_scheduled),
+            });
+        }
+        parts.push(clean_s);
+    }
+
+    if stats.deferred_apps > 0 {
+        parts.push(match lang {
+            Language::Ru => format!("Перенесено в «Следы»: {}", stats.deferred_apps),
+            Language::En => format!("Moved to 'Traces': {}", stats.deferred_apps),
+        });
+    }
+    if stats.cancelled_apps > 0 {
+        parts.push(match lang {
+            Language::Ru => format!("Отменено: {}", stats.cancelled_apps),
+            Language::En => format!("Cancelled: {}", stats.cancelled_apps),
+        });
+    }
+    if stats.failed_apps > 0 {
+        parts.push(match lang {
+            Language::Ru => format!("Ошибок: {}", stats.failed_apps),
+            Language::En => format!("Errors: {}", stats.failed_apps),
+        });
+    }
+
+    let mut msg = if parts.is_empty() {
+        tr(lang, "Готово.", "Done.").to_string()
+    } else {
+        format!("{}.", parts.join(". "))
+    };
+    if stats.backup_saved {
+        msg.push_str(tr(
+            lang,
+            " Бэкап реестра сохранён.",
+            " Registry backup saved.",
+        ));
+    }
+
+    let ok = stats.failed_apps == 0 && (stats.removed_apps > 0 || stats.cancelled_apps == 0);
+    (ok, msg)
+}
+
 pub enum WorkerEvent {
     StatusChecked {
         id: &'static str,
@@ -266,12 +376,25 @@ pub enum WorkerEvent {
         removed_ids: Vec<String>,
         traces_to_review: Option<AppTracesReport>,
         uninstalled_app: Option<InstalledApp>,
+        auto_cleanup: Option<TraceCleanupReport>,
+        deferred_to_traces: bool,
+        cancelled: bool,
         summary_ok: bool,
         summary_msg: String,
     },
     TraceCleanupFinished {
         report: TraceCleanupReport,
     },
+    UpdateChecked {
+        result: Result<UpdateCheckResult, String>,
+        auto_install: bool,
+    },
+    UpdateProgress {
+        version: String,
+        downloaded: u64,
+        total: u64,
+    },
+    UpdateApplied(Result<(), String>),
 }
 
 #[derive(Debug, Clone)]
@@ -299,7 +422,9 @@ pub struct PostUninstallTracesPrompt {
 
 pub struct TrixApp {
     pub config: AppConfig,
-    applied_theme: Option<ThemeId>,
+    applied_visual_key: Option<(ThemeId, Option<AccentColor>)>,
+    app_logo_texture: Option<egui::TextureHandle>,
+    pub update_status: UpdateUiState,
     pub active_category: TweakCategory,
     pub tweaks: Vec<Arc<dyn Tweak>>,
     tweak_order: Vec<&'static str>,
@@ -311,9 +436,11 @@ pub struct TrixApp {
     pub selected_drives: HashSet<char>,
     pub drives_dropdown_open: bool,
     pub system_card_open: bool,
+    pub internet_card_open: bool,
     pub apps_card_open: bool,
     pub registry_card_open: bool,
     pub disk_card_open: bool,
+    pub active_cleanup_preset: Option<CleanupPreset>,
     pub reg_backup: Option<BackupSummary>,
     pub reg_targets_cache: HashMap<&'static str, Vec<RegTarget>>,
     pub excluded_reg_keys: HashSet<String>,
@@ -357,12 +484,14 @@ pub struct TrixApp {
     pub uninstall_queue_total: usize,
     pub uninstall_queue_done: usize,
     pub uninstall_queue_removed_any: bool,
+    pub uninstall_batch_stats: UninstallBatchStats,
     pub pending_quick_prompt_app_id: Option<String>,
     pub uninstaller_search: String,
     pub selected_app_id: Option<String>,
     pub app_sort_col: AppSortCol,
     pub app_sort_asc: bool,
     pub is_admin: bool,
+    pub disk: DiskAnalyzerController,
     pub status_toast: Option<StatusToast>,
     pub toast_anchor_top: f32,
     pub last_sidebar_w: f32,
@@ -377,8 +506,18 @@ pub struct TrixApp {
 impl TrixApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let config = AppConfig::load();
-        config.theme.palette().apply_to_ctx(&cc.egui_ctx);
+        let initial_palette = config.theme.palette_with_accent(config.accent);
+        initial_palette.apply_to_ctx(&cc.egui_ctx);
+        apply_animation_pref(&cc.egui_ctx, config.reduced_motion);
         cc.egui_ctx.set_zoom_factor(config.ui_scale);
+
+        let logo_bytes = include_bytes!("../../assets/icon_64.rgba");
+        let logo_image = egui::ColorImage::from_rgba_unmultiplied([64, 64], logo_bytes);
+        let app_logo_texture = Some(cc.egui_ctx.load_texture(
+            "trix_app_logo_64",
+            logo_image,
+            egui::TextureOptions::LINEAR,
+        ));
 
         let (tx, rx) = mpsc::channel();
         let tweaks = all_tweaks();
@@ -395,7 +534,9 @@ impl TrixApp {
         let reg_backup = load_backup_summary();
 
         let mut app = Self {
-            applied_theme: Some(config.theme),
+            applied_visual_key: Some((config.theme, config.accent)),
+            app_logo_texture,
+            update_status: UpdateUiState::Idle,
             config,
             active_category: TweakCategory::Cleanup,
             tweaks,
@@ -408,9 +549,11 @@ impl TrixApp {
             selected_drives: HashSet::new(),
             drives_dropdown_open: false,
             system_card_open: true,
+            internet_card_open: true,
             apps_card_open: true,
             registry_card_open: true,
             disk_card_open: true,
+            active_cleanup_preset: Some(CleanupPreset::Safe),
             reg_backup,
             reg_targets_cache: HashMap::new(),
             excluded_reg_keys: HashSet::new(),
@@ -454,12 +597,14 @@ impl TrixApp {
             uninstall_queue_total: 0,
             uninstall_queue_done: 0,
             uninstall_queue_removed_any: false,
+            uninstall_batch_stats: UninstallBatchStats::default(),
             pending_quick_prompt_app_id: None,
             uninstaller_search: String::new(),
             selected_app_id: None,
             app_sort_col: AppSortCol::Name,
             app_sort_asc: true,
             is_admin,
+            disk: DiskAnalyzerController::default(),
             status_toast: None,
             toast_anchor_top: 0.0,
             last_sidebar_w: 260.0,
@@ -472,7 +617,62 @@ impl TrixApp {
         };
 
         app.start_scan(&cc.egui_ctx);
+        if app.config.auto_update_on_startup {
+            app.start_update_check(&cc.egui_ctx, true);
+        }
         app
+    }
+
+    pub fn start_update_check(&mut self, ctx: &egui::Context, auto_install: bool) {
+        if matches!(
+            self.update_status,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update_status = UpdateUiState::Checking;
+        let tx = self.tx.clone();
+        let ctx_bg = ctx.clone();
+        ctx.request_repaint();
+        thread::spawn(move || {
+            let result = check_latest_release();
+            let _ = tx.send(WorkerEvent::UpdateChecked {
+                result,
+                auto_install,
+            });
+            ctx_bg.request_repaint();
+        });
+    }
+
+    pub fn start_update_install(&mut self, ctx: &egui::Context, release: ReleaseInfo) {
+        if matches!(self.update_status, UpdateUiState::Downloading { .. }) {
+            return;
+        }
+        let version = release.version.clone();
+        let total = release.asset_size;
+        self.update_status = UpdateUiState::Downloading {
+            version: version.clone(),
+            downloaded: 0,
+            total,
+        };
+        let tx = self.tx.clone();
+        let ctx_bg = ctx.clone();
+        ctx.request_repaint();
+        thread::spawn(move || {
+            let ver_cb = version.clone();
+            let tx_cb = tx.clone();
+            let ctx_cb = ctx_bg.clone();
+            let res = download_and_install_update(&release, &|prog| {
+                let _ = tx_cb.send(WorkerEvent::UpdateProgress {
+                    version: ver_cb.clone(),
+                    downloaded: prog.downloaded,
+                    total: prog.total,
+                });
+                ctx_cb.request_repaint();
+            });
+            let _ = tx.send(WorkerEvent::UpdateApplied(res));
+            ctx_bg.request_repaint();
+        });
     }
 
     pub fn cached_meta(&self, id: &'static str) -> Option<&TweakMetadata> {
@@ -606,6 +806,96 @@ impl TrixApp {
                 }
             })
             .collect()
+    }
+
+    pub fn cleanup_preset_bytes(&self, preset: CleanupPreset) -> u64 {
+        let mut total = 0u64;
+        for &id in &self.tweak_order {
+            let Some(meta) = self.meta_cache.get(id) else {
+                continue;
+            };
+            if meta.category != TweakCategory::Cleanup
+                || meta.section == CleanupSection::DiskOptimization
+            {
+                continue;
+            }
+            let qualifies = match preset {
+                CleanupPreset::Safe => meta.min_preset == CleanupPreset::Safe,
+                CleanupPreset::Standard => {
+                    matches!(meta.min_preset, CleanupPreset::Safe | CleanupPreset::Standard)
+                }
+                CleanupPreset::Aggressive => true,
+            };
+            if !qualifies {
+                continue;
+            }
+            match self.statuses.get(id) {
+                Some(TweakStatus::Cleanable { bytes, .. })
+                | Some(TweakStatus::ShortcutsCleanable { bytes, .. })
+                | Some(TweakStatus::RegistryCleanable { bytes, .. }) => {
+                    total = total.saturating_add(*bytes);
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+
+    pub fn apply_cleanup_preset(&mut self, preset: CleanupPreset) {
+        self.selected.clear();
+        for &id in &self.tweak_order {
+            let Some(meta) = self.meta_cache.get(id) else {
+                continue;
+            };
+            if meta.category != TweakCategory::Cleanup
+                || meta.section == CleanupSection::DiskOptimization
+            {
+                continue;
+            }
+            let status = self.statuses.get(id);
+            if matches!(status, Some(TweakStatus::Unavailable(_))) {
+                continue;
+            }
+            if meta.hide_when_unavailable && status.is_none() {
+                continue;
+            }
+
+            let select = match preset {
+                CleanupPreset::Safe => {
+                    meta.min_preset == CleanupPreset::Safe
+                        && matches!(
+                            status,
+                            Some(TweakStatus::Cleanable { bytes, .. }) if *bytes > 0
+                        )
+                        || (meta.min_preset == CleanupPreset::Safe
+                            && matches!(
+                                status,
+                                Some(TweakStatus::ShortcutsCleanable { count, .. })
+                                    | Some(TweakStatus::RegistryCleanable { count, .. })
+                                    if *count > 0
+                            ))
+                        || (meta.min_preset == CleanupPreset::Safe
+                            && matches!(status, Some(TweakStatus::SystemAction("DNS"))))
+                }
+                CleanupPreset::Standard => {
+                    matches!(meta.min_preset, CleanupPreset::Safe | CleanupPreset::Standard)
+                        && (matches!(
+                            status,
+                            Some(TweakStatus::Cleanable { bytes, .. }) if *bytes > 0
+                        ) || matches!(
+                            status,
+                            Some(TweakStatus::ShortcutsCleanable { count, .. })
+                                | Some(TweakStatus::RegistryCleanable { count, .. })
+                                if *count > 0
+                        ) || matches!(status, Some(TweakStatus::SystemAction("DNS"))))
+                }
+                CleanupPreset::Aggressive => true,
+            };
+            if select {
+                self.selected.insert(id);
+            }
+        }
+        self.active_cleanup_preset = Some(preset);
     }
 
     pub fn request_apply_selected(&mut self, ctx: &egui::Context) {
@@ -1034,11 +1324,17 @@ impl TrixApp {
         self.uninstall_queue_total = self.uninstall_queue.len();
         self.uninstall_queue_done = 0;
         self.uninstall_queue_removed_any = false;
+        self.uninstall_batch_stats = UninstallBatchStats {
+            active: true,
+            fast_mode: self.uninstall_fast_silent && !self.uninstall_force_mode,
+            ..Default::default()
+        };
         self.process_next_in_uninstall_queue(ctx);
     }
 
     pub fn process_next_in_uninstall_queue(&mut self, ctx: &egui::Context) {
         let lang = self.config.language;
+        let fast_auto = self.uninstall_fast_silent && !self.uninstall_force_mode;
         while let Some(app) = self.uninstall_queue.pop_front() {
             self.selected_apps_for_removal.remove(&app.id);
             let step_num = self.uninstall_queue_done + 1;
@@ -1047,6 +1343,65 @@ impl TrixApp {
 
             // Case 1: Leftover-only entry (handled cleanly in ALL modes: Standard, Fast, No-traces, Force)
             if app.is_leftover_only {
+                if fast_auto {
+                    let cached = self.app_traces_cache.get(&app.id).cloned();
+                    let all_apps = self.installed_apps.clone();
+                    self.is_applying = true;
+                    self.status_toast = None;
+                    self.apply_progress = Some(ApplyProgress {
+                        current_step: step_num,
+                        completed: step_num - 1,
+                        total,
+                        current_label: match lang {
+                            Language::Ru => format!("Очистка следов: {}", app.name),
+                            Language::En => format!("Cleaning traces: {}", app.name),
+                        },
+                        freed_so_far: 0,
+                    });
+                    ctx.request_repaint();
+
+                    let tx = self.tx.clone();
+                    let ctx_bg = ctx.clone();
+                    thread::spawn(move || {
+                        let report = cached.unwrap_or_else(|| scan_app_traces(&app, &all_apps));
+                        let auto_cleanup = if !report.items.is_empty() {
+                            let all_ids: HashSet<String> =
+                                report.items.iter().map(|i| i.id.clone()).collect();
+                            let rep = execute_trace_cleanup(&report.items, &all_ids);
+                            let _ = tx.send(WorkerEvent::BackupUpdated(load_backup_summary()));
+                            if rep.skipped == 0 {
+                                remove_deferred_leftover(&app.id);
+                            }
+                            Some(rep)
+                        } else {
+                            remove_deferred_leftover(&app.id);
+                            None
+                        };
+                        let _ = tx.send(WorkerEvent::ApplyProgress(ApplyProgress {
+                            current_step: step_num,
+                            completed: step_num,
+                            total,
+                            current_label: tr(lang, "Готово", "Done").to_string(),
+                            freed_so_far: 0,
+                        }));
+                        let _ = tx.send(WorkerEvent::UninstallFinished {
+                            removed_ids: vec![app.id],
+                            traces_to_review: None,
+                            uninstalled_app: None,
+                            auto_cleanup,
+                            deferred_to_traces: false,
+                            cancelled: false,
+                            summary_ok: true,
+                            summary_msg: match lang {
+                                Language::Ru => format!("Следы очищены: {} ({step_num}/{total}).", app.name),
+                                Language::En => format!("Traces cleaned: {} ({step_num}/{total}).", app.name),
+                            },
+                        });
+                        ctx_bg.request_repaint();
+                    });
+                    return;
+                }
+
                 if let Some(cached) = self.app_traces_cache.get(&app.id).cloned() {
                     if !cached.items.is_empty() {
                         self.pending_post_uninstall_traces = Some(PostUninstallTracesPrompt {
@@ -1118,22 +1473,69 @@ impl TrixApp {
                 let mut removed_ids = Vec::new();
                 let mut traces_to_review: Option<AppTracesReport> = None;
                 let mut uninstalled_app: Option<InstalledApp> = None;
+                let mut auto_cleanup: Option<TraceCleanupReport> = None;
+                let mut deferred_to_traces = false;
+                let mut cancelled = false;
 
                 let (summary_ok, summary_msg) = match build_uninstall_command(&app, fast_silent) {
                     None => {
                         let live = scan_app_traces(&app, &all_apps);
                         if !live.items.is_empty() {
-                            traces_to_review = Some(live);
-                            uninstalled_app = Some(app.clone());
-                            (
-                                true,
-                                tr(
-                                    lang,
-                                    "Найдены оставшиеся следы программы.",
-                                    "Remaining application traces found.",
+                            if fast_silent && !skip_traces {
+                                let _ = tx.send(WorkerEvent::ApplyProgress(ApplyProgress {
+                                    current_step: step_num,
+                                    completed: step_num - 1,
+                                    total,
+                                    current_label: match lang {
+                                        Language::Ru => format!("Чистка следов: {}", app.name),
+                                        Language::En => format!("Cleaning traces: {}", app.name),
+                                    },
+                                    freed_so_far: 0,
+                                }));
+                                ctx_bg.request_repaint();
+                                let all_ids: HashSet<String> =
+                                    live.items.iter().map(|i| i.id.clone()).collect();
+                                let rep = execute_trace_cleanup(&live.items, &all_ids);
+                                let _ = tx.send(WorkerEvent::BackupUpdated(load_backup_summary()));
+                                removed_ids.push(app.id.clone());
+                                auto_cleanup = Some(rep);
+                                (
+                                    true,
+                                    match lang {
+                                        Language::Ru => format!("Следы очищены: {} ({step_num}/{total}).", app.name),
+                                        Language::En => format!("Traces cleaned: {} ({step_num}/{total}).", app.name),
+                                    },
                                 )
-                                .to_string(),
-                            )
+                            } else if skip_traces {
+                                let _ = save_deferred_leftover(&app, &live);
+                                removed_ids.push(app.id.clone());
+                                deferred_to_traces = true;
+                                (
+                                    true,
+                                    match lang {
+                                        Language::Ru => format!(
+                                            "Следы перенесены в «Следы»: {} ({step_num}/{total}).",
+                                            app.name
+                                        ),
+                                        Language::En => format!(
+                                            "Moved to 'Traces': {} ({step_num}/{total}).",
+                                            app.name
+                                        ),
+                                    },
+                                )
+                            } else {
+                                traces_to_review = Some(live);
+                                uninstalled_app = Some(app.clone());
+                                (
+                                    true,
+                                    tr(
+                                        lang,
+                                        "Найдены оставшиеся следы программы.",
+                                        "Remaining application traces found.",
+                                    )
+                                    .to_string(),
+                                )
+                            }
                         } else {
                             (
                                 false,
@@ -1141,9 +1543,14 @@ impl TrixApp {
                             )
                         }
                     }
-                    Some(cmd) => match run_uninstall_command_reliable(&cmd, app.install_location.as_deref()) {
+                    Some(cmd) => match run_uninstall_command_reliable_opts(
+                        &cmd,
+                        app.install_location.as_deref(),
+                        fast_silent,
+                    ) {
                         Ok(exit_code) => {
                             if detect_uninstall_cancelled(&app, exit_code) {
+                                cancelled = true;
                                 (
                                     false,
                                     match lang {
@@ -1159,7 +1566,55 @@ impl TrixApp {
                                 )
                             } else {
                                 removed_ids.push(app.id.clone());
-                                if !skip_traces {
+                                if skip_traces {
+                                    let _ = tx.send(WorkerEvent::ApplyProgress(ApplyProgress {
+                                        current_step: step_num,
+                                        completed: step_num - 1,
+                                        total,
+                                        current_label: match lang {
+                                            Language::Ru => format!("Сохранение следов: {}", app.name),
+                                            Language::En => format!("Saving traces: {}", app.name),
+                                        },
+                                        freed_so_far: 0,
+                                    }));
+                                    ctx_bg.request_repaint();
+                                    let live = scan_app_traces(&app, &all_apps);
+                                    if !live.items.is_empty() {
+                                        let _ = save_deferred_leftover(&app, &live);
+                                        deferred_to_traces = true;
+                                    }
+                                } else if fast_silent {
+                                    let _ = tx.send(WorkerEvent::ApplyProgress(ApplyProgress {
+                                        current_step: step_num,
+                                        completed: step_num - 1,
+                                        total,
+                                        current_label: match lang {
+                                            Language::Ru => format!("Поиск следов: {}", app.name),
+                                            Language::En => format!("Scanning traces: {}", app.name),
+                                        },
+                                        freed_so_far: 0,
+                                    }));
+                                    ctx_bg.request_repaint();
+                                    let live = scan_app_traces(&app, &all_apps);
+                                    if !live.items.is_empty() {
+                                        let _ = tx.send(WorkerEvent::ApplyProgress(ApplyProgress {
+                                            current_step: step_num,
+                                            completed: step_num - 1,
+                                            total,
+                                            current_label: match lang {
+                                                Language::Ru => format!("Чистка следов: {}", app.name),
+                                                Language::En => format!("Cleaning traces: {}", app.name),
+                                            },
+                                            freed_so_far: 0,
+                                        }));
+                                        ctx_bg.request_repaint();
+                                        let all_ids: HashSet<String> =
+                                            live.items.iter().map(|i| i.id.clone()).collect();
+                                        let rep = execute_trace_cleanup(&live.items, &all_ids);
+                                        let _ = tx.send(WorkerEvent::BackupUpdated(load_backup_summary()));
+                                        auto_cleanup = Some(rep);
+                                    }
+                                } else {
                                     let live = scan_app_traces(&app, &all_apps);
                                     if !live.items.is_empty() {
                                         traces_to_review = Some(live);
@@ -1168,9 +1623,22 @@ impl TrixApp {
                                 }
                                 (
                                     true,
-                                    match lang {
-                                        Language::Ru => format!("Удалено: {} ({step_num}/{total}).", app.name),
-                                        Language::En => format!("Uninstalled: {} ({step_num}/{total}).", app.name),
+                                    if deferred_to_traces && !fast_silent {
+                                        match lang {
+                                            Language::Ru => format!(
+                                                "Удалено: {} ({step_num}/{total}). Оставшиеся следы перенесены в «Следы».",
+                                                app.name
+                                            ),
+                                            Language::En => format!(
+                                                "Uninstalled: {} ({step_num}/{total}). Remaining traces moved to 'Traces'.",
+                                                app.name
+                                            ),
+                                        }
+                                    } else {
+                                        match lang {
+                                            Language::Ru => format!("Удалено: {} ({step_num}/{total}).", app.name),
+                                            Language::En => format!("Uninstalled: {} ({step_num}/{total}).", app.name),
+                                        }
                                     },
                                 )
                             }
@@ -1198,6 +1666,9 @@ impl TrixApp {
                     removed_ids,
                     traces_to_review,
                     uninstalled_app,
+                    auto_cleanup,
+                    deferred_to_traces,
+                    cancelled,
                     summary_ok,
                     summary_msg,
                 });
@@ -1209,6 +1680,13 @@ impl TrixApp {
         // Queue fully drained!
         self.uninstall_queue_total = 0;
         self.uninstall_queue_done = 0;
+        if self.uninstall_batch_stats.active && self.uninstall_batch_stats.fast_mode {
+            let stats = std::mem::take(&mut self.uninstall_batch_stats);
+            let (ok, msg) = format_uninstall_batch_summary(lang, &stats);
+            self.push_toast(ok, msg);
+        } else {
+            self.uninstall_batch_stats = UninstallBatchStats::default();
+        }
         if self.uninstall_queue_removed_any {
             self.uninstall_queue_removed_any = false;
             self.start_load_apps(ctx);
@@ -1388,23 +1866,8 @@ impl TrixApp {
                     self.scan_progress = None;
                     if !self.initial_auto_select_done {
                         self.initial_auto_select_done = true;
-                        for &id in &self.tweak_order {
-                            let Some(meta) = self.meta_cache.get(id) else {
-                                continue;
-                            };
-                            if meta.safe_for_select_all
-                                && matches!(
-                                    meta.section,
-                                    CleanupSection::System | CleanupSection::AppsAndBrowsers
-                                )
-                                && matches!(
-                                    self.statuses.get(id),
-                                    Some(TweakStatus::Cleanable { bytes, .. }) if *bytes > 0
-                                )
-                            {
-                                self.selected.insert(id);
-                            }
-                        }
+                        let preset = self.active_cleanup_preset.unwrap_or(CleanupPreset::Safe);
+                        self.apply_cleanup_preset(preset);
                     }
                 }
                 WorkerEvent::ApplyProgress(progress) => {
@@ -1561,6 +2024,9 @@ impl TrixApp {
                     removed_ids,
                     traces_to_review,
                     uninstalled_app,
+                    auto_cleanup,
+                    deferred_to_traces,
+                    cancelled,
                     summary_ok,
                     summary_msg,
                 } => {
@@ -1569,12 +2035,35 @@ impl TrixApp {
                     self.pending_exit_modal = false;
                     if !removed_ids.is_empty() {
                         self.uninstall_queue_removed_any = true;
+                        self.uninstall_batch_stats.removed_apps += removed_ids.len();
+                    }
+                    if deferred_to_traces {
+                        self.uninstall_batch_stats.deferred_apps += 1;
+                    }
+                    if cancelled {
+                        self.uninstall_batch_stats.cancelled_apps += 1;
+                    } else if !summary_ok {
+                        self.uninstall_batch_stats.failed_apps += 1;
+                    }
+                    if let Some(ref rep) = auto_cleanup {
+                        self.uninstall_batch_stats.reg_deleted += rep.reg_deleted;
+                        self.uninstall_batch_stats.files_recycled += rep.files_recycled;
+                        self.uninstall_batch_stats.reboot_scheduled += rep.reboot_scheduled;
+                        self.uninstall_batch_stats.services_removed += rep.services_removed;
+                        self.uninstall_batch_stats.tasks_removed += rep.tasks_removed;
+                        self.uninstall_batch_stats.freed_bytes = self
+                            .uninstall_batch_stats
+                            .freed_bytes
+                            .saturating_add(rep.freed_bytes);
+                        self.uninstall_batch_stats.backup_saved |= rep.backup_saved;
                     }
                     for id in &removed_ids {
                         self.selected_apps_for_removal.remove(id);
                         self.app_traces_cache.remove(id);
                     }
-                    self.push_toast(summary_ok, summary_msg);
+                    if !self.uninstall_batch_stats.fast_mode {
+                        self.push_toast(summary_ok, summary_msg);
+                    }
                     if let (Some(rep), Some(u_app)) = (traces_to_review, uninstalled_app) {
                         let queue_step = (self.uninstall_queue_total > 1).then_some((
                             self.uninstall_queue_done + 1,
@@ -1645,6 +2134,45 @@ impl TrixApp {
                         self.start_load_apps(ctx);
                     }
                 }
+                WorkerEvent::UpdateChecked {
+                    result,
+                    auto_install,
+                } => match result {
+                    Ok(UpdateCheckResult::UpToDate { latest_tag }) => {
+                        self.update_status = UpdateUiState::UpToDate { latest_tag };
+                    }
+                    Ok(UpdateCheckResult::UpdateAvailable(info)) => {
+                        if auto_install && info.download_url.is_some() {
+                            self.start_update_install(ctx, info);
+                        } else {
+                            self.update_status = UpdateUiState::Available(info);
+                        }
+                    }
+                    Err(err) => {
+                        self.update_status = UpdateUiState::Error(err);
+                    }
+                },
+                WorkerEvent::UpdateProgress {
+                    version,
+                    downloaded,
+                    total,
+                } => {
+                    self.update_status = UpdateUiState::Downloading {
+                        version,
+                        downloaded,
+                        total,
+                    };
+                }
+                WorkerEvent::UpdateApplied(res) => match res {
+                    Ok(()) => {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(err) => {
+                        self.update_status = UpdateUiState::Error(err.clone());
+                        self.push_toast(false, err);
+                    }
+                },
             }
         }
     }
@@ -1670,29 +2198,62 @@ impl TrixApp {
                     .stroke(Stroke::new(1.0_f32, palette.border_subtle)),
             )
             .show(ctx, |ui| {
-                // Header: Logo + App Title + Gear Settings icon button
+                // Header: Glossy App Logo + Title + inline Version + Gear Settings icon button
                 let (hdr_rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 32.0),
                     egui::Sense::hover(),
                 );
-                icons::paint_logo_mark(
-                    ui.painter(),
-                    egui::pos2(hdr_rect.left() + 13.0, hdr_rect.center().y),
-                    palette,
+                let logo_rect = Rect::from_min_size(
+                    egui::pos2(hdr_rect.left(), hdr_rect.center().y - 13.0),
+                    egui::vec2(26.0, 26.0),
                 );
-                ui.painter().text(
-                    egui::pos2(hdr_rect.left() + 36.0, hdr_rect.center().y - 1.0),
-                    egui::Align2::LEFT_CENTER,
-                    "TrixWinTweaker",
-                    font_bold(16.0),
+                if let Some(ref tex) = self.app_logo_texture {
+                    ui.painter().image(
+                        tex.id(),
+                        logo_rect,
+                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    icons::paint_logo_mark(
+                        ui.painter(),
+                        egui::pos2(hdr_rect.left() + 13.0, hdr_rect.center().y),
+                        palette,
+                    );
+                }
+                let title_galley = ui.painter().layout_no_wrap(
+                    "TrixWinTweaker".to_owned(),
+                    font_bold(15.0),
                     palette.text_primary,
                 );
+                let title_pos = egui::pos2(
+                    hdr_rect.left() + 33.0,
+                    hdr_rect.center().y - title_galley.size().y * 0.5,
+                );
+                let title_w = title_galley.size().x;
+                ui.painter()
+                    .galley(title_pos, title_galley, palette.text_primary);
 
                 // Gear settings button on top-right of sidebar
                 let gear_rect = Rect::from_min_size(
                     egui::pos2(hdr_rect.right() - 28.0, hdr_rect.center().y - 14.0),
                     egui::vec2(28.0, 28.0),
                 );
+                let ver_x = title_pos.x + title_w + 5.0;
+                if ver_x + 28.0 < gear_rect.left() {
+                    let ver_label = format!("v{CURRENT_VERSION}");
+                    let ver_galley = ui.painter().layout_no_wrap(
+                        ver_label,
+                        font_regular(10.5),
+                        palette.text_muted,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(ver_x, hdr_rect.center().y - ver_galley.size().y * 0.5 + 1.5),
+                        ver_galley,
+                        palette.text_muted,
+                    );
+                }
+
                 let gear_resp = ui
                     .interact(
                         gear_rect,
@@ -1713,6 +2274,13 @@ impl TrixApp {
                 }
                 let gear_color = lerp_color(palette.text_muted, palette.text_primary, gear_t);
                 icons::paint_gear_icon(ui.painter(), gear_rect.center(), 15.0, gear_color);
+                if matches!(self.update_status, UpdateUiState::Available(_)) {
+                    ui.painter().circle_filled(
+                        egui::pos2(gear_rect.right() - 5.0, gear_rect.top() + 5.0),
+                        3.5_f32,
+                        palette.accent,
+                    );
+                }
                 if gear_resp.clicked() {
                     self.show_settings = true;
                 }
@@ -1780,6 +2348,14 @@ impl TrixApp {
                                 icon_color,
                             );
                         }
+                        TweakCategory::DiskAnalyzer => {
+                            icons::paint_disk_icon(
+                                ui.painter(),
+                                egui::pos2(rect.left() + 18.0, rect.center().y),
+                                15.0,
+                                icon_color,
+                            );
+                        }
                     }
 
                     let text_color = if is_active {
@@ -1806,44 +2382,22 @@ impl TrixApp {
 
                     if response.clicked() {
                         self.active_category = category;
+                        if category != TweakCategory::DiskAnalyzer {
+                            self.disk.loupe_menu_open = false;
+                            self.disk.context_menu = None;
+                        }
                         if category == TweakCategory::Uninstaller && !self.apps_loaded {
                             self.start_load_apps(ctx);
+                        } else if category == TweakCategory::DiskAnalyzer {
+                            self.disk.refresh_volumes(lang);
                         }
                     }
                 }
 
-                // Bottom-anchored section: Apply + Search + Admin indicator, and Info panel directly above it
+                // Bottom-anchored section: Apply + Search right at the bottom, and Info panel directly above it
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    // Subtle admin status & version row at the very bottom
-                    ui.horizontal(|ui| {
-                        let (dot_color, label) = if self.is_admin {
-                            (
-                                palette.success,
-                                tr(lang, "Администратор", "Administrator"),
-                            )
-                        } else {
-                            (palette.warning, tr(lang, "Без прав админа", "Standard user"))
-                        };
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot_rect.center(), 3.2_f32, dot_color);
-                        ui.label(
-                            RichText::new(label)
-                                .font(font_regular(11.5))
-                                .color(palette.text_muted),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new("v0.13.1")
-                                    .font(font_regular(11.0))
-                                    .color(palette.text_muted),
-                            );
-                        });
-                    });
-
-                    ui.add_space(10.0);
-
-                    // Action row: Apply button (with embedded progress bar!) + Search icon button
+                    let is_disk = self.active_category == TweakCategory::DiskAnalyzer;
+                    // Action row: Apply / Uninstall / Analyze button + Search icon button
                     let full_w = ui.available_width();
                     let row_h = 38.0;
                     let (act_rect, _) =
@@ -1872,7 +2426,11 @@ impl TrixApp {
                         search_resp.hovered(),
                         0.12,
                     );
-                    let search_active = self.search_open || !self.search_query.is_empty();
+                    let search_active = if is_disk {
+                        self.disk.loupe_menu_open || self.disk.lookup_state.is_some()
+                    } else {
+                        self.search_open || !self.search_query.is_empty()
+                    };
                     let s_bg = if search_active {
                         Color32::from_rgba_unmultiplied(
                             palette.accent.r(),
@@ -1907,15 +2465,132 @@ impl TrixApp {
                         15.0,
                         s_icon_col,
                     );
+                    if is_disk {
+                        search_resp.clone().on_hover_text(tr(
+                            lang,
+                            "Проверить выбранный файл на вирусы или найти информацию в интернете",
+                            "Scan selected file for viruses or look up info online",
+                        ));
+                    }
                     if search_resp.clicked() {
-                        self.search_open = !self.search_open;
-                        if self.search_open {
-                            self.search_just_opened = true;
+                        if is_disk {
+                            self.disk.target_menu_open = false;
+                            self.disk.disk_settings_menu_open = false;
+                            self.disk.loupe_menu_open = !self.disk.loupe_menu_open;
+                        } else {
+                            self.search_open = !self.search_open;
+                            if self.search_open {
+                                self.search_just_opened = true;
+                            }
                         }
                     }
+                    if is_disk && self.disk.loupe_menu_open {
+                        disk_analyzer_tab::render_loupe_popup(self, ctx, palette, search_btn_rect);
+                    }
 
-                    // Render Apply button (with built-in progress bar when applying!)
-                    if let Some(progress) = self.apply_progress.clone() {
+                    // Render Apply / Uninstall / Analyze button
+                    if is_disk {
+                        let scanning = self.disk.is_scanning;
+                        let can_scan = self.disk.selected_target.is_some();
+                        let apply_resp = ui
+                            .interact(
+                                apply_rect,
+                                ui.make_persistent_id("sidebar_disk_analyze_btn"),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let hov_t = ctx.animate_bool_with_time(
+                            ui.make_persistent_id("disk_analyze_hov"),
+                            apply_resp.hovered(),
+                            0.12,
+                        );
+                        let r = CornerRadius::same(8);
+                        if scanning {
+                            ui.painter().rect_filled(apply_rect, r, palette.bg_elevated);
+                            let t = ctx.input(|i| i.time);
+                            let cycle = (t * 0.75).fract() as f32;
+                            let bar_w = apply_rect.width() * 0.42;
+                            let bx = apply_rect.left() - bar_w + (apply_rect.width() + bar_w) * cycle;
+                            let bar_rect = Rect::from_min_size(
+                                egui::pos2(bx, apply_rect.top()),
+                                egui::vec2(bar_w, apply_rect.height()),
+                            )
+                            .intersect(apply_rect);
+                            if bar_rect.width() > 2.0 {
+                                ui.painter().rect_filled(bar_rect, r, palette.accent);
+                            }
+                            ui.painter().rect_stroke(
+                                apply_rect,
+                                r,
+                                Stroke::new(1.0_f32, palette.accent_hover),
+                                StrokeKind::Inside,
+                            );
+                            let recs = self
+                                .disk
+                                .scan_progress_records
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            let lbl = match lang {
+                                Language::Ru => format!("Стоп ({recs})"),
+                                Language::En => format!("Stop ({recs})"),
+                            };
+                            let accent_fg = palette.accent_fg();
+                            let lg = layout_single_line_ellipsis(
+                                ui.painter(),
+                                &lbl,
+                                font_semibold(12.2),
+                                accent_fg,
+                                apply_rect.width() - 16.0,
+                            );
+                            ui.painter().galley(
+                                egui::pos2(
+                                    apply_rect.center().x - lg.size().x * 0.5,
+                                    apply_rect.center().y - lg.size().y * 0.5,
+                                ),
+                                lg,
+                                accent_fg,
+                            );
+                            if apply_resp.clicked() {
+                                self.disk.cancel_scan();
+                            }
+                        } else {
+                            let bg = if can_scan {
+                                lerp_color(palette.accent, palette.accent_hover, hov_t * 0.65)
+                            } else {
+                                palette.bg_elevated
+                            };
+                            ui.painter().rect_filled(apply_rect, r, bg);
+                            ui.painter().rect_stroke(
+                                apply_rect,
+                                r,
+                                Stroke::new(1.0_f32, if can_scan { bg } else { palette.border }),
+                                StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                apply_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                tr(lang, "Анализ", "Analyze"),
+                                font_semibold(13.5),
+                                if can_scan {
+                                    palette.accent_fg()
+                                } else {
+                                    palette.text_muted
+                                },
+                            );
+                            if apply_resp.clicked() {
+                                if let Some(target) = self.disk.selected_target.clone() {
+                                    self.disk.start_scan(
+                                        target,
+                                        lang,
+                                        self.config.disk_settings.map_color_scheme,
+                                        ctx,
+                                    );
+                                } else {
+                                    self.disk.refresh_volumes(lang);
+                                    self.disk.target_menu_open = true;
+                                }
+                            }
+                        }
+                    } else if let Some(progress) = self.apply_progress.clone() {
                         let target_frac = progress.fraction().max(0.08_f32);
                         let smooth_frac = ctx.animate_value_with_time(
                             ui.make_persistent_id("apply_btn_progress"),
@@ -1960,17 +2635,18 @@ impl TrixApp {
 
                         let pct = progress.percent();
                         let short_text = format!("{pct}% • {}", progress.current_label);
+                        let accent_fg = palette.accent_fg();
                         let label_galley = layout_single_line_ellipsis(
                             ui.painter(),
                             &short_text,
                             font_semibold(12.0),
-                            Color32::WHITE,
+                            accent_fg,
                             apply_rect.width() - 16.0,
                         );
                         let lx = apply_rect.center().x - label_galley.size().x * 0.5;
                         let ly = apply_rect.center().y - label_galley.size().y * 0.5;
                         ui.painter()
-                            .galley(egui::pos2(lx, ly), label_galley, Color32::WHITE);
+                            .galley(egui::pos2(lx, ly), label_galley, accent_fg);
                     } else {
                         let can_apply = total_selected > 0 && !self.is_applying;
                         let apply_resp = ui.interact(
@@ -2039,7 +2715,11 @@ impl TrixApp {
                             base_word.to_string()
                         };
                         let txt_color = if can_apply {
-                            Color32::WHITE
+                            if is_uninst {
+                                Color32::WHITE
+                            } else {
+                                palette.accent_fg()
+                            }
                         } else {
                             palette.text_muted
                         };
@@ -2060,7 +2740,9 @@ impl TrixApp {
                                     .cloned()
                                     .collect();
                                 if !chosen.is_empty() {
-                                    if chosen.iter().all(|a| a.is_leftover_only) {
+                                    let fast_auto =
+                                        self.uninstall_fast_silent && !self.uninstall_force_mode;
+                                    if chosen.iter().all(|a| a.is_leftover_only) || fast_auto {
                                         self.start_uninstall_apps(chosen, ctx);
                                     } else {
                                         self.pending_uninstall_confirm = Some(chosen);
@@ -2072,10 +2754,17 @@ impl TrixApp {
                         }
                     }
 
+                    // Target selector dropdown sits right above the Analyze button on Disk Analyzer tab!
+                    if is_disk {
+                        ui.add_space(8.0);
+                        disk_analyzer_tab::render_sidebar_target_selector(self, ui, ctx, palette);
+                        self.toast_anchor_top -= 42.0;
+                    }
+
                     // Expandable search input smoothly above the Apply row
                     let search_t = ctx.animate_bool_with_time(
                         ui.make_persistent_id("search_drawer_anim"),
-                        self.search_open,
+                        !is_disk && self.search_open,
                         0.16,
                     );
                     if search_t > 0.02 {
@@ -2141,7 +2830,11 @@ impl TrixApp {
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                if let Some(ref info) = self.hovered_info {
+                                if is_disk && self.disk.lookup_state.is_some() {
+                                    disk_analyzer_tab::render_sidebar_lookup_panel(
+                                        self, ui, ctx, palette,
+                                    );
+                                } else if let Some(ref info) = self.hovered_info {
                                     ui.label(
                                         RichText::new(&info.title)
                                             .font(font_semibold(13.0))
@@ -2239,6 +2932,79 @@ impl TrixApp {
                                             RichText::new(freed_line)
                                                 .font(font_semibold(12.0))
                                                 .color(palette.success),
+                                        );
+                                    }
+                                } else if is_disk
+                                    && self.disk.selected_node.is_some()
+                                    && self.disk.active_snapshot.is_some()
+                                {
+                                    let sel_id = self.disk.selected_node.unwrap();
+                                    let snap = self.disk.active_snapshot.as_ref().unwrap();
+                                    let info = disk_analyzer_tab::hover_info_for_node(
+                                        snap,
+                                        sel_id,
+                                        self.disk.current_root_node,
+                                        self.disk.size_mode,
+                                        self.config.disk_settings.size_unit,
+                                        lang,
+                                    );
+                                    ui.label(
+                                        RichText::new(&info.title)
+                                            .font(font_semibold(13.0))
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.add_space(6.0);
+                                    let (dot_col, risk_text) = match info.risk {
+                                        RiskLevel::Safe => (
+                                            palette.success,
+                                            tr(lang, "Безопасно", "Safe"),
+                                        ),
+                                        RiskLevel::Caution => (
+                                            palette.warning,
+                                            tr(lang, "Требует внимания", "Caution"),
+                                        ),
+                                        RiskLevel::Danger => (
+                                            palette.danger,
+                                            tr(lang, "Высокий риск", "High risk"),
+                                        ),
+                                    };
+                                    ui.horizontal(|ui| {
+                                        let (d_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(12.0, 12.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        icons::paint_risk_dot(ui.painter(), d_rect.center(), dot_col);
+                                        ui.label(
+                                            RichText::new(risk_text)
+                                                .font(font_semibold(11.5))
+                                                .color(dot_col),
+                                        );
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(&info.description)
+                                            .font(font_regular(12.0))
+                                            .color(palette.text_secondary),
+                                    );
+                                    if let Some(ref warn) = info.warning {
+                                        let warn_col = match info.risk {
+                                            RiskLevel::Safe => palette.text_muted,
+                                            RiskLevel::Caution => palette.warning,
+                                            RiskLevel::Danger => palette.danger,
+                                        };
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(warn)
+                                                .font(font_regular(11.5))
+                                                .color(warn_col),
+                                        );
+                                    }
+                                    if let Some(ref detail) = info.detail {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(detail)
+                                                .font(font_regular(11.0))
+                                                .color(palette.text_muted),
                                         );
                                     }
                                 } else {
@@ -3415,20 +4181,20 @@ impl TrixApp {
                 } else if self.uninstall_fast_silent && self.uninstall_skip_traces {
                     tr(
                         lang,
-                        "Режим: Быстрый тихий деинсталлятор, без поиска следов.",
-                        "Mode: Fast silent uninstaller, without trace scanning.",
+                        "Режим: Автоудаление без подтверждений; оставшиеся следы перенесутся в раздел «Следы».",
+                        "Mode: Hands-free removal; remaining traces move to 'Traces'.",
                     )
                 } else if self.uninstall_fast_silent {
                     tr(
                         lang,
-                        "Режим: Быстрый тихий деинсталлятор + поиск следов после завершения.",
-                        "Mode: Fast silent uninstaller + trace scan after exit.",
+                        "Режим: Автоудаление без подтверждений с автоочисткой всех следов.",
+                        "Mode: Hands-free removal with automatic trace cleanup.",
                     )
                 } else if self.uninstall_skip_traces {
                     tr(
                         lang,
-                        "Режим: Только стандартный деинсталлятор, без поиска следов.",
-                        "Mode: Standard uninstaller only, without trace scanning.",
+                        "Режим: Стандартный деинсталлятор; оставшиеся следы перенесутся в раздел «Следы».",
+                        "Mode: Standard uninstaller; remaining traces move to 'Traces'.",
                     )
                 } else {
                     tr(
@@ -3717,14 +4483,76 @@ impl eframe::App for TrixApp {
 
         self.drain_events(ctx);
 
+        if let Some((ok, msg)) = self.disk.poll(
+            self.config.language,
+            self.config.disk_settings.map_color_scheme,
+            self.config.disk_settings.auto_scan_on_select,
+            self.config.reduced_motion,
+            ctx,
+        ) {
+            self.push_toast(ok, msg);
+        }
+
+        // Drag-and-drop folder / $MFT / CSV support -> auto-switch to Disk Analyzer & scan
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped.is_empty() {
+            let paths: Vec<std::path::PathBuf> =
+                dropped.into_iter().filter_map(|f| f.path).collect();
+            if !paths.is_empty() {
+                let target = if paths.len() == 1 {
+                    let p = &paths[0];
+                    let ext = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if p.is_dir() {
+                        Some(ScanTarget::Folder(p.clone()))
+                    } else if ext == "csv" {
+                        Some(ScanTarget::CsvFile(p.clone()))
+                    } else if ext == "mft" || fname == "$mft" || fname.contains("mft") {
+                        Some(ScanTarget::MftFile(p.clone()))
+                    } else {
+                        p.parent().map(|par| ScanTarget::Folder(par.to_path_buf()))
+                    }
+                } else {
+                    let dirs: Vec<std::path::PathBuf> =
+                        paths.into_iter().filter(|p| p.is_dir()).collect();
+                    if dirs.is_empty() {
+                        None
+                    } else if dirs.len() == 1 {
+                        Some(ScanTarget::Folder(dirs[0].clone()))
+                    } else {
+                        Some(ScanTarget::MultiFolders(dirs))
+                    }
+                };
+                if let Some(t) = target {
+                    self.active_category = TweakCategory::DiskAnalyzer;
+                    self.disk.refresh_volumes(self.config.language);
+                    self.disk.start_scan(
+                        t,
+                        self.config.language,
+                        self.config.disk_settings.map_color_scheme,
+                        ctx,
+                    );
+                }
+            }
+        }
+
         if (ctx.zoom_factor() - self.config.ui_scale).abs() > 0.001 {
             ctx.set_zoom_factor(self.config.ui_scale);
         }
 
-        let palette = self.config.theme.palette();
-        if self.applied_theme != Some(self.config.theme) {
+        let palette = self.config.theme.palette_with_accent(self.config.accent);
+        let visual_key = (self.config.theme, self.config.accent);
+        if self.applied_visual_key != Some(visual_key) {
             palette.apply_to_ctx(ctx);
-            self.applied_theme = Some(self.config.theme);
+            self.applied_visual_key = Some(visual_key);
         }
 
         self.render_sidebar(ctx, palette);
@@ -3744,6 +4572,9 @@ impl eframe::App for TrixApp {
                 TweakCategory::Uninstaller => {
                     uninstaller_tab::render(self, ui, palette, &mut next_hovered);
                 }
+                TweakCategory::DiskAnalyzer => {
+                    disk_analyzer_tab::render(self, ui, palette, &mut next_hovered);
+                }
             });
 
         if self.hovered_info != next_hovered {
@@ -3752,6 +4583,7 @@ impl eframe::App for TrixApp {
         }
 
         settings_modal::render(self, ctx, palette);
+        disk_analyzer_tab::render_modals(self, ctx, palette);
         self.render_registry_inspector_modal(ctx, palette);
         uninstaller_tab::render_traces_modal(self, ctx, palette);
         self.render_uninstall_confirm_modal(ctx, palette);
@@ -3761,13 +4593,22 @@ impl eframe::App for TrixApp {
         self.render_exit_modal(ctx, palette);
         self.render_status_toast(ctx, palette);
 
-        // Full monitor refresh rate only during active progress animation
+        // Repaint actively only when scanning/applying/rendering/animating — idle CPU stays near 0%!
         if self.is_applying
             || self.is_scanning
             || self.is_loading_apps
             || !self.traces_loading_ids.is_empty()
+            || self.disk.is_rendering_map
+            || self.disk.is_sunburst_animating()
+            || self.disk.snap_io_busy
+            || self.disk.dup_deleting
+            || self.disk.file_op_busy
+            || self.disk.is_smart_busy()
+            || self.disk.lookup_state.as_ref().is_some_and(|s| s.is_running)
         {
             ctx.request_repaint();
+        } else if self.disk.is_scanning || self.disk.dup_scanning {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
     }
 }
@@ -3834,5 +4675,49 @@ mod tests {
         assert!(msg_en.contains("Success!"));
         assert!(msg_en.contains("3.0 MB"));
         assert!(msg_en.contains("C:"));
+    }
+
+    #[test]
+    fn formats_uninstall_batch_summary_modes() {
+        let cleaned = UninstallBatchStats {
+            active: true,
+            fast_mode: true,
+            removed_apps: 2,
+            reg_deleted: 15,
+            files_recycled: 4,
+            reboot_scheduled: 1,
+            freed_bytes: 5 * 1024 * 1024,
+            backup_saved: true,
+            ..Default::default()
+        };
+        let (ok_ru, msg_ru) = format_uninstall_batch_summary(Language::Ru, &cleaned);
+        assert!(ok_ru);
+        assert!(msg_ru.contains("Удалено программ: 2"));
+        assert!(msg_ru.contains("реестр — 15"));
+        assert!(msg_ru.contains("в Корзину — 4"));
+        assert!(msg_ru.contains("на перезагрузку — 1"));
+        assert!(msg_ru.contains("Бэкап реестра сохранён"));
+
+        let deferred = UninstallBatchStats {
+            active: true,
+            fast_mode: true,
+            removed_apps: 1,
+            deferred_apps: 1,
+            ..Default::default()
+        };
+        let (ok_def, msg_def) = format_uninstall_batch_summary(Language::En, &deferred);
+        assert!(ok_def);
+        assert!(msg_def.contains("Uninstalled apps: 1"));
+        assert!(msg_def.contains("Moved to 'Traces': 1"));
+
+        let failed = UninstallBatchStats {
+            active: true,
+            fast_mode: true,
+            failed_apps: 1,
+            ..Default::default()
+        };
+        let (ok_fail, msg_fail) = format_uninstall_batch_summary(Language::Ru, &failed);
+        assert!(!ok_fail);
+        assert!(msg_fail.contains("Ошибок: 1"));
     }
 }

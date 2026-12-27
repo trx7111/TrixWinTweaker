@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -126,8 +126,367 @@ pub fn build_uninstall_command(app: &InstalledApp, fast_silent: bool) -> Option<
     Some(fix_msi_install_switch(raw))
 }
 
+fn normalize_button_caption(raw: &str) -> String {
+    let stripped: String = raw.chars().filter(|&c| c != '&').collect();
+    stripped
+        .trim()
+        .trim_end_matches(['>', '<', '.', '!', '?', '…', ' ', '\t', '\r', '\n'])
+        .trim()
+        .to_lowercase()
+}
+
+pub(crate) fn is_reboot_dialog_text(text: &str) -> bool {
+    let low = text.to_lowercase();
+    const REBOOT_MARKERS: &[&str] = &[
+        "перезагруз",
+        "перезапустить компьютер",
+        "перезапустить сейчас",
+        "требуется перезагрузка",
+        "restart your computer",
+        "restart the computer",
+        "restart now",
+        "restart windows",
+        "reboot",
+    ];
+    REBOOT_MARKERS.iter().any(|m| low.contains(m))
+}
+
+pub(crate) fn classify_dialog_button(raw_caption: &str, is_reboot_dialog: bool) -> bool {
+    let norm = normalize_button_caption(raw_caption);
+    if norm.is_empty() {
+        return false;
+    }
+
+    if is_reboot_dialog {
+        const DEFER_BUTTONS: &[&str] = &[
+            "нет",
+            "no",
+            "позже",
+            "later",
+            "перезагрузить позже",
+            "restart later",
+            "reboot later",
+            "не перезагружать",
+            "do not restart",
+            "don't restart",
+            "нет, я перезагружу компьютер позже",
+            "no, i will restart the computer later",
+            "отмена",
+            "cancel",
+            "закрыть",
+            "close",
+        ];
+        return DEFER_BUTTONS.contains(&norm.as_str());
+    }
+
+    const REJECT_SUBSTRINGS: &[&str] = &[
+        "отмен",
+        "cancel",
+        "назад",
+        "back",
+        "исправ",
+        "repair",
+        "измен",
+        "modify",
+        "change",
+        "переустанов",
+        "reinstall",
+        "перезагруз",
+        "restart",
+        "reboot",
+        "помощ",
+        "help",
+        "подробн",
+        "details",
+    ];
+    if REJECT_SUBSTRINGS.iter().any(|bad| norm.contains(bad)) {
+        return false;
+    }
+
+    const ALLOW_EXACT: &[&str] = &[
+        // Russian
+        "да",
+        "да, удалить",
+        "да для всех",
+        "удалить",
+        "удалить всё",
+        "удалить все",
+        "удалить программу",
+        "деинсталлировать",
+        "далее",
+        "вперёд",
+        "вперед",
+        "ок",
+        "готово",
+        "завершить",
+        "закрыть",
+        "продолжить",
+        "принять",
+        "подтвердить",
+        "начать",
+        "начать удаление",
+        "выполнить",
+        // English
+        "yes",
+        "yes to all",
+        "yes, uninstall",
+        "yes, remove",
+        "uninstall",
+        "uninstall now",
+        "remove",
+        "remove all",
+        "next",
+        "ok",
+        "finish",
+        "done",
+        "close",
+        "continue",
+        "accept",
+        "confirm",
+        "start",
+        "proceed",
+    ];
+    if ALLOW_EXACT.contains(&norm.as_str()) {
+        return true;
+    }
+
+    if (norm.starts_with("удалить ") || norm.starts_with("uninstall "))
+        && !norm.contains("не ")
+        && !norm.contains("don't")
+        && !norm.contains("do not")
+    {
+        return true;
+    }
+
+    false
+}
+
 #[cfg(target_os = "windows")]
+mod auto_click {
+    use std::collections::{HashMap, HashSet};
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::time::{Duration, Instant};
+
+    use super::{classify_dialog_button, is_reboot_dialog_text};
+
+    const GWL_STYLE: i32 = -16;
+    const BM_CLICK: u32 = 0x00F5;
+    const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
+    const TOP_WINDOW_COOLDOWN: Duration = Duration::from_millis(800);
+    const CHILD_BUTTON_COOLDOWN: Duration = Duration::from_millis(1200);
+    const MAX_COMBINED_TEXT_CHARS: usize = 4096;
+
+    #[repr(C)]
+    struct JobObjectBasicProcessIdList {
+        number_of_assigned_processes: u32,
+        number_of_process_ids_in_list: u32,
+        process_id_list: [usize; 64],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryInformationJobObject(
+            h_job: *mut c_void,
+            info_class: i32,
+            info: *mut c_void,
+            info_len: u32,
+            return_len: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn EnumChildWindows(
+            h_wnd_parent: *mut c_void,
+            lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn IsWindowEnabled(hwnd: *mut c_void) -> i32;
+        fn GetClassNameW(hwnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowLongW(hwnd: *mut c_void, n_index: i32) -> i32;
+        fn PostMessageW(hwnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> i32;
+    }
+
+    pub(super) fn collect_job_pids(
+        job: *mut c_void,
+        assigned: bool,
+        primary_pid: u32,
+    ) -> HashSet<u32> {
+        let mut pids = HashSet::new();
+        pids.insert(primary_pid);
+        if assigned && !job.is_null() {
+            unsafe {
+                let mut list: JobObjectBasicProcessIdList = std::mem::zeroed();
+                let mut ret_len: u32 = 0;
+                let ok = QueryInformationJobObject(
+                    job,
+                    JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                    (&mut list as *mut _) as *mut c_void,
+                    size_of::<JobObjectBasicProcessIdList>() as u32,
+                    &mut ret_len,
+                );
+                if ok != 0 {
+                    let count = (list.number_of_process_ids_in_list as usize).min(64);
+                    for &raw_pid in &list.process_id_list[..count] {
+                        if raw_pid != 0 {
+                            pids.insert(raw_pid as u32);
+                        }
+                    }
+                }
+            }
+        }
+        pids
+    }
+
+    unsafe fn read_window_text(hwnd: *mut c_void) -> String {
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    unsafe fn read_window_class_lower(hwnd: *mut c_void) -> String {
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase()
+    }
+
+    unsafe fn is_push_button_child(child: *mut c_void) -> bool {
+        let cls = read_window_class_lower(child);
+        if cls == "button" {
+            let style = GetWindowLongW(child, GWL_STYLE) & 0x0F;
+            // BS_PUSHBUTTON (0x00), BS_DEFPUSHBUTTON (0x01), BS_COMMANDLINK (0x0E), BS_DEFCOMMANDLINK (0x0F)
+            matches!(style, 0x00 | 0x01 | 0x0E | 0x0F)
+        } else {
+            matches!(cls.as_str(), "tbutton" | "tnewbutton" | "tbitbtn")
+        }
+    }
+
+    struct TopEnumCtx<'a> {
+        allowed_pids: &'a HashSet<u32>,
+        cooldowns: &'a mut HashMap<isize, Instant>,
+        now: Instant,
+    }
+
+    struct ChildEnumCtx {
+        combined_text: String,
+        buttons: Vec<(isize, String)>,
+    }
+
+    unsafe extern "system" fn enum_child_cb(child: *mut c_void, l_param: isize) -> i32 {
+        let ctx = &mut *(l_param as *mut ChildEnumCtx);
+        if IsWindowVisible(child) == 0 {
+            return 1;
+        }
+        let text = read_window_text(child);
+        if !text.is_empty() && ctx.combined_text.len() < MAX_COMBINED_TEXT_CHARS {
+            ctx.combined_text.push('\n');
+            let remaining = MAX_COMBINED_TEXT_CHARS.saturating_sub(ctx.combined_text.len());
+            for ch in text.chars() {
+                if ch.len_utf8() > remaining
+                    || ctx.combined_text.len() + ch.len_utf8() > MAX_COMBINED_TEXT_CHARS
+                {
+                    break;
+                }
+                ctx.combined_text.push(ch);
+            }
+        }
+        if IsWindowEnabled(child) != 0 && !text.is_empty() && is_push_button_child(child) {
+            ctx.buttons.push((child as isize, text));
+        }
+        1
+    }
+
+    unsafe extern "system" fn enum_top_cb(top_hwnd: *mut c_void, l_param: isize) -> i32 {
+        let ctx = &mut *(l_param as *mut TopEnumCtx<'_>);
+        if IsWindowVisible(top_hwnd) == 0 || IsWindowEnabled(top_hwnd) == 0 {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(top_hwnd, &mut pid);
+        if !ctx.allowed_pids.contains(&pid) {
+            return 1;
+        }
+
+        let top_key = top_hwnd as isize;
+        if let Some(&last) = ctx.cooldowns.get(&top_key) {
+            if ctx.now.duration_since(last) < TOP_WINDOW_COOLDOWN {
+                return 1;
+            }
+        }
+
+        let mut child_ctx = ChildEnumCtx {
+            combined_text: read_window_text(top_hwnd),
+            buttons: Vec::new(),
+        };
+        let child_ptr = (&mut child_ctx as *mut ChildEnumCtx) as isize;
+        EnumChildWindows(top_hwnd, enum_child_cb, child_ptr);
+
+        if child_ctx.buttons.is_empty() {
+            return 1;
+        }
+
+        let is_reboot = is_reboot_dialog_text(&child_ctx.combined_text);
+        for (child_key, caption) in child_ctx.buttons {
+            if let Some(&last) = ctx.cooldowns.get(&child_key) {
+                if ctx.now.duration_since(last) < CHILD_BUTTON_COOLDOWN {
+                    continue;
+                }
+            }
+            if classify_dialog_button(&caption, is_reboot) {
+                let _ = PostMessageW(child_key as *mut c_void, BM_CLICK, 0, 0);
+                ctx.cooldowns.insert(child_key, ctx.now);
+                ctx.cooldowns.insert(top_key, ctx.now);
+                break; // max 1 click per top-level dialog per tick
+            }
+        }
+        1
+    }
+
+    pub(super) fn click_job_uninstaller_dialogs(
+        allowed_pids: &HashSet<u32>,
+        cooldowns: &mut HashMap<isize, Instant>,
+    ) {
+        if allowed_pids.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut top_ctx = TopEnumCtx {
+            allowed_pids,
+            cooldowns,
+            now,
+        };
+        unsafe {
+            EnumWindows(enum_top_cb, (&mut top_ctx as *mut TopEnumCtx<'_>) as isize);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
 pub fn run_command_in_job_object(cmd_line: &str, work_dir: Option<&Path>) -> Result<u32, String> {
+    run_command_in_job_object_opts(cmd_line, work_dir, false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_command_in_job_object_opts(
+    cmd_line: &str,
+    work_dir: Option<&Path>,
+    auto_click_dialogs: bool,
+) -> Result<u32, String> {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
@@ -137,6 +496,7 @@ pub fn run_command_in_job_object(cmd_line: &str, work_dir: Option<&Path>) -> Res
 
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const INFINITE: u32 = 0xFFFF_FFFF;
+    const WAIT_OBJECT_0: u32 = 0;
     const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
 
     struct HandleGuard(*mut c_void);
@@ -270,26 +630,67 @@ pub fn run_command_in_job_object(cmd_line: &str, work_dir: Option<&Path>) -> Res
 
         ResumeThread(thread_guard.0);
 
-        WaitForSingleObject(proc_guard.0, INFINITE);
         let mut exit_code: u32 = 0;
-        let _ = GetExitCodeProcess(proc_guard.0, &mut exit_code);
+        if !auto_click_dialogs {
+            WaitForSingleObject(proc_guard.0, INFINITE);
+            let _ = GetExitCodeProcess(proc_guard.0, &mut exit_code);
 
-        if assigned {
-            let deadline = Instant::now() + Duration::from_secs(15 * 60);
-            while Instant::now() < deadline {
-                let mut info: JobObjectBasicAccountingInformation = std::mem::zeroed();
-                let mut ret_len: u32 = 0;
-                let q_ok = QueryInformationJobObject(
-                    job.0,
-                    JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
-                    (&mut info as *mut _) as *mut c_void,
-                    size_of::<JobObjectBasicAccountingInformation>() as u32,
-                    &mut ret_len,
-                );
-                if q_ok == 0 || info.active_processes == 0 {
-                    break;
+            if assigned {
+                let deadline = Instant::now() + Duration::from_secs(15 * 60);
+                while Instant::now() < deadline {
+                    let mut info: JobObjectBasicAccountingInformation = std::mem::zeroed();
+                    let mut ret_len: u32 = 0;
+                    let q_ok = QueryInformationJobObject(
+                        job.0,
+                        JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                        (&mut info as *mut _) as *mut c_void,
+                        size_of::<JobObjectBasicAccountingInformation>() as u32,
+                        &mut ret_len,
+                    );
+                    if q_ok == 0 || info.active_processes == 0 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(150));
                 }
-                thread::sleep(Duration::from_millis(150));
+            }
+        } else {
+            let started = Instant::now();
+            let deadline = started + Duration::from_secs(15 * 60);
+            let mut primary_exited = false;
+            let mut next_click = started + Duration::from_millis(350);
+            let mut cooldowns: HashMap<isize, Instant> = HashMap::new();
+
+            while Instant::now() < deadline {
+                if !primary_exited {
+                    let wait = WaitForSingleObject(proc_guard.0, 200);
+                    if wait == WAIT_OBJECT_0 {
+                        primary_exited = true;
+                        let _ = GetExitCodeProcess(proc_guard.0, &mut exit_code);
+                    }
+                } else {
+                    if !assigned {
+                        break;
+                    }
+                    let mut info: JobObjectBasicAccountingInformation = std::mem::zeroed();
+                    let mut ret_len: u32 = 0;
+                    let q_ok = QueryInformationJobObject(
+                        job.0,
+                        JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                        (&mut info as *mut _) as *mut c_void,
+                        size_of::<JobObjectBasicAccountingInformation>() as u32,
+                        &mut ret_len,
+                    );
+                    if q_ok == 0 || info.active_processes == 0 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+
+                if Instant::now() >= next_click {
+                    let pids = auto_click::collect_job_pids(job.0, assigned, pi.dw_process_id);
+                    auto_click::click_job_uninstaller_dialogs(&pids, &mut cooldowns);
+                    next_click = Instant::now() + Duration::from_millis(550);
+                }
             }
         }
 
@@ -298,20 +699,40 @@ pub fn run_command_in_job_object(cmd_line: &str, work_dir: Option<&Path>) -> Res
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn run_command_in_job_object(_cmd_line: &str, _work_dir: Option<&Path>) -> Result<u32, String> {
+#[allow(dead_code)]
+pub fn run_command_in_job_object(cmd_line: &str, work_dir: Option<&Path>) -> Result<u32, String> {
+    run_command_in_job_object_opts(cmd_line, work_dir, false)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn run_command_in_job_object_opts(
+    _cmd_line: &str,
+    _work_dir: Option<&Path>,
+    _auto_click_dialogs: bool,
+) -> Result<u32, String> {
     Err("Доступно только в Windows".to_string())
 }
 
 /// Runs an uninstaller command inside a Job Object, retrying up to 8 times on MSI busy (code 1618)
 /// and giving Windows a brief settling pause before scanning leftover traces or launching the next app.
+#[allow(dead_code)]
 pub fn run_uninstall_command_reliable(cmd_line: &str, work_dir: Option<&Path>) -> Result<u32, String> {
+    run_uninstall_command_reliable_opts(cmd_line, work_dir, false)
+}
+
+/// Runs an uninstaller command inside a Job Object with optional Job-scoped dialog auto-clicking.
+pub fn run_uninstall_command_reliable_opts(
+    cmd_line: &str,
+    work_dir: Option<&Path>,
+    auto_click_dialogs: bool,
+) -> Result<u32, String> {
     const ERROR_INSTALL_ALREADY_RUNNING: u32 = 1618;
     const MAX_ATTEMPTS: usize = 8;
 
     let mut attempt = 0usize;
     loop {
         attempt += 1;
-        let code = run_command_in_job_object(cmd_line, work_dir)?;
+        let code = run_command_in_job_object_opts(cmd_line, work_dir, auto_click_dialogs)?;
         if code == ERROR_INSTALL_ALREADY_RUNNING && attempt < MAX_ATTEMPTS {
             std::thread::sleep(std::time::Duration::from_millis(1500));
             continue;
@@ -721,6 +1142,7 @@ mod tests {
             is_system_component: false,
             is_leftover_only: false,
             leftover_origin: None,
+            extra_leftover_paths: Vec::new(),
         }
     }
 
@@ -805,5 +1227,101 @@ mod tests {
         let code = run_command_in_job_object("cmd.exe /C exit 0", None)
             .expect("Job Object execution should succeed");
         assert_eq!(code, 0);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn runs_trivial_process_with_auto_click_enabled() {
+        let code = run_command_in_job_object_opts("cmd.exe /C exit 0", None, true)
+            .expect("Job Object execution with auto-click should succeed");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn classifies_auto_click_buttons_and_blocks_reboot_dialogs() {
+        assert_eq!(normalize_button_caption("&Next >"), "next");
+        assert_eq!(normalize_button_caption("  &Да!  "), "да");
+        assert_eq!(normalize_button_caption("&Uninstall..."), "uninstall");
+
+        // Normal uninstall dialog buttons
+        for ok in [
+            "&Да",
+            "Да, удалить",
+            "Да для всех",
+            "&Удалить",
+            "Удалить программу",
+            "Удалить всё",
+            "Далее >",
+            "ОК",
+            "Готово",
+            "Завершить",
+            "Закрыть",
+            "&Yes",
+            "Yes to All",
+            "Uninstall",
+            "Uninstall Now",
+            "Remove",
+            "Next >",
+            "OK",
+            "Finish",
+            "Done",
+            "Close",
+            "Continue",
+            "Accept",
+            "Proceed",
+        ] {
+            assert!(classify_dialog_button(ok, false), "expected allow for {ok:?}");
+        }
+
+        // Rejected buttons in normal dialogs
+        for bad in [
+            "Нет",
+            "No",
+            "Отмена",
+            "Cancel",
+            "< Назад",
+            "Back",
+            "Исправить",
+            "Repair",
+            "Изменить",
+            "Modify",
+            "Перезагрузить сейчас",
+            "Restart now",
+            "Справка",
+            "Help",
+            "Подробнее",
+            "Details",
+            "Не удалять",
+            "Don't uninstall",
+            "",
+        ] {
+            assert!(!classify_dialog_button(bad, false), "expected reject for {bad:?}");
+        }
+
+        // Reboot dialog detection
+        assert!(is_reboot_dialog_text("Требуется перезагрузка компьютера для завершения удаления."));
+        assert!(is_reboot_dialog_text("You must restart your computer to finish removing Demo."));
+        assert!(is_reboot_dialog_text("Would you like to reboot now?"));
+        assert!(!is_reboot_dialog_text("Вы действительно хотите удалить программу Demo?"));
+
+        // Reboot dialog safety: ONLY defer/decline buttons are allowed
+        for defer in [
+            "&Нет",
+            "No",
+            "Позже",
+            "Later",
+            "Перезагрузить позже",
+            "Restart later",
+            "Нет, я перезагружу компьютер позже",
+            "No, I will restart the computer later",
+            "Отмена",
+            "Cancel",
+            "Закрыть",
+        ] {
+            assert!(classify_dialog_button(defer, true), "expected defer allow for {defer:?}");
+        }
+        for dangerous in ["Да", "Yes", "ОК", "OK", "Готово", "Finish", "Перезагрузить", "Restart"] {
+            assert!(!classify_dialog_button(dangerous, true), "expected reboot block for {dangerous:?}");
+        }
     }
 }

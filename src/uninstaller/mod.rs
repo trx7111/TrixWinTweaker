@@ -18,7 +18,8 @@ pub use leftovers::{
 #[allow(unused_imports)]
 pub use runner::{
     build_uninstall_command, detect_uninstall_cancelled, execute_trace_cleanup,
-    run_command_in_job_object, run_uninstall_command_reliable, TraceCleanupReport,
+    run_command_in_job_object, run_command_in_job_object_opts, run_uninstall_command_reliable,
+    run_uninstall_command_reliable_opts, TraceCleanupReport,
 };
 #[allow(unused_imports)]
 pub use traces::{scan_app_traces, AppTracesReport, TraceConfidence, TraceItem, TraceKind};

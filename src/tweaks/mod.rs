@@ -3,6 +3,7 @@ pub mod cleanmgr_com;
 pub mod cleanup;
 pub mod registry_cleanup;
 pub mod shortcuts;
+pub mod winapp2;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -14,10 +15,15 @@ use crate::i18n::{format_bytes_lang, Language};
 pub enum TweakCategory {
     Cleanup,
     Uninstaller,
+    DiskAnalyzer,
 }
 
 impl TweakCategory {
-    pub const ALL: [TweakCategory; 2] = [TweakCategory::Cleanup, TweakCategory::Uninstaller];
+    pub const ALL: [TweakCategory; 3] = [
+        TweakCategory::Cleanup,
+        TweakCategory::Uninstaller,
+        TweakCategory::DiskAnalyzer,
+    ];
 
     pub fn title_for(self, lang: Language) -> &'static str {
         match (self, lang) {
@@ -25,6 +31,8 @@ impl TweakCategory {
             (TweakCategory::Cleanup, Language::En) => "Cleanup",
             (TweakCategory::Uninstaller, Language::Ru) => "Удаление программ",
             (TweakCategory::Uninstaller, Language::En) => "Uninstall Apps",
+            (TweakCategory::DiskAnalyzer, Language::Ru) => "Анализ диска",
+            (TweakCategory::DiskAnalyzer, Language::En) => "Disk Analyzer",
         }
     }
 }
@@ -39,9 +47,17 @@ pub enum RiskLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CleanupSection {
     System,
+    Internet,
     AppsAndBrowsers,
     Registry,
     DiskOptimization,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupPreset {
+    Safe,
+    Standard,
+    Aggressive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +96,7 @@ pub struct TweakMetadata {
     pub conflicts_with: &'static [&'static str],
     pub folder_path: Option<PathBuf>,
     pub safe_for_select_all: bool,
+    pub min_preset: CleanupPreset,
     pub hide_when_unavailable: bool,
     pub reversible: bool,
 }
@@ -148,6 +165,7 @@ pub fn all_tweaks() -> Vec<Arc<dyn Tweak>> {
     let mut list = cleanup::cleanup_tweaks();
     list.extend(shortcuts::shortcut_tweaks());
     list.extend(app_caches::app_cache_tweaks());
+    list.extend(winapp2::winapp2_tweaks());
     list.extend(registry_cleanup::registry_cleanup_tweaks());
     list
 }
@@ -225,6 +243,7 @@ mod tests {
                 conflicts_with: &[],
                 folder_path: None,
                 safe_for_select_all: true,
+                min_preset: CleanupPreset::Safe,
                 hide_when_unavailable: false,
                 reversible: false,
             }
@@ -282,5 +301,37 @@ mod tests {
 
         let missing = missing_dependencies(&selected, &tweaks, &statuses, Language::Ru);
         assert_eq!(missing, vec![("base", "Базовый твик")]);
+    }
+
+    #[test]
+    fn all_tweaks_have_unique_ids_and_valid_presets() {
+        let tweaks = all_tweaks();
+        let mut seen = HashSet::new();
+        for t in tweaks {
+            let m = t.meta();
+            assert!(
+                seen.insert(m.id),
+                "Duplicate tweak id detected: {}",
+                m.id
+            );
+            assert!(
+                !m.name.trim().is_empty() && !m.name_en.trim().is_empty(),
+                "Empty name for tweak {}",
+                m.id
+            );
+            assert!(
+                !m.description.trim().is_empty() && !m.description_en.trim().is_empty(),
+                "Empty description for tweak {}",
+                m.id
+            );
+            if matches!(m.risk, RiskLevel::Caution | RiskLevel::Danger) {
+                assert_eq!(
+                    m.min_preset,
+                    CleanupPreset::Aggressive,
+                    "Caution/Danger tweak {} must require Aggressive preset",
+                    m.id
+                );
+            }
+        }
     }
 }

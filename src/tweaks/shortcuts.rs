@@ -6,8 +6,8 @@ use std::sync::Arc;
 use crate::i18n::Language;
 use crate::tweaks::cleanup::{is_file_deletable, list_fixed_drives, program_data, roaming_app_data};
 use crate::tweaks::{
-    format_bytes, ApplyReport, CleanupSection, RiskLevel, Tweak, TweakCategory, TweakMetadata,
-    TweakStatus,
+    format_bytes, ApplyReport, CleanupPreset, CleanupSection, RiskLevel, Tweak, TweakCategory,
+    TweakMetadata, TweakStatus,
 };
 
 pub const BROKEN_SHORTCUTS_ID: &str = "cleanup_broken_shortcuts";
@@ -557,6 +557,7 @@ impl Tweak for BrokenShortcutsTweak {
             conflicts_with: &[],
             folder_path: None,
             safe_for_select_all: false,
+            min_preset: CleanupPreset::Aggressive,
             hide_when_unavailable: false,
             reversible: false,
         }

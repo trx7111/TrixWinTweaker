@@ -185,6 +185,28 @@ pub fn paint_apps_icon(painter: &Painter, center: Pos2, size: f32, color: Color3
     }
 }
 
+/// Crisp circular storage pie-chart icon for the Disk Analyzer sidebar tab.
+pub fn paint_disk_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.44;
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26);
+    painter.circle_filled(center, r, fill);
+    painter.circle_stroke(center, r, Stroke::new(1.35_f32, color));
+
+    // Pie slice wedge in top-right quadrant
+    let mut pts = vec![center];
+    let steps = 6usize;
+    for i in 0..=steps {
+        let ang = -std::f32::consts::FRAC_PI_2
+            + (i as f32 / steps as f32) * (std::f32::consts::FRAC_PI_2 * 0.92);
+        pts.push(Pos2::new(center.x + ang.cos() * r, center.y + ang.sin() * r));
+    }
+    let slice_fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 95);
+    painter.add(Shape::convex_polygon(pts, slice_fill, Stroke::new(1.0_f32, color)));
+
+    // Small platter hub dot
+    painter.circle_filled(center, r * 0.22, color);
+}
+
 /// Crisp isometric cube / registry node icon for opening a key in Regedit.
 pub fn paint_registry_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let r = size * 0.44;

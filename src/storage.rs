@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -299,6 +299,27 @@ pub fn save_deferred_leftovers(items: Vec<DeferredLeftover>) -> Result<(), Strin
     persist(&mut store)
 }
 
+/// Copies the current embedded state (settings, registry backup, deferred leftovers)
+/// into `<target_exe>:trix_state` so self-updates preserve all user state without external files.
+pub fn copy_embedded_state_to_exe(target_exe: &Path) -> Result<(), String> {
+    let mut store = global_store().lock().unwrap_or_else(|e| e.into_inner());
+    ensure_loaded(&mut store);
+    if !current_exe_supports_ntfs_streams() {
+        return Ok(());
+    }
+    let json = serde_json::to_vec(&store.state)
+        .map_err(|e| format!("Не удалось сериализовать состояние: {e}"))?;
+    let mut os: OsString = target_exe.as_os_str().to_os_string();
+    os.push(STREAM_SUFFIX);
+    let stream_path = PathBuf::from(os);
+    let mut file = fs::File::create(&stream_path)
+        .map_err(|e| format!("Не удалось записать поток состояния в обновление: {e}"))?;
+    file.write_all(&json)
+        .map_err(|e| format!("Ошибка записи потока состояния: {e}"))?;
+    let _ = file.sync_all();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,9 +332,13 @@ mod tests {
     fn embedded_state_json_roundtrip() {
         let orig = EmbeddedState {
             config: AppConfig {
-                theme: ThemeId::EmeraldNight,
+                theme: ThemeId::Emerald,
+                accent: None,
                 language: Language::En,
                 ui_scale: 1.15,
+                reduced_motion: true,
+                auto_update_on_startup: false,
+                disk_settings: Default::default(),
             },
             last_registry_backup: Some(RegistryBackup {
                 timestamp: "26.12.2026 18:45".to_string(),

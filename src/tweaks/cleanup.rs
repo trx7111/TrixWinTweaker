@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::tweaks::cleanmgr_com;
 use crate::tweaks::{
-    format_bytes, ApplyReport, CleanupSection, InspectItem, RiskLevel, Tweak, TweakCategory,
-    TweakMetadata, TweakStatus,
+    format_bytes, ApplyReport, CleanupPreset, CleanupSection, InspectItem, RiskLevel, Tweak,
+    TweakCategory, TweakMetadata, TweakStatus,
 };
 
 #[cfg(target_os = "windows")]
@@ -127,7 +127,7 @@ pub(crate) fn hidden_command(program: &str) -> Command {
     cmd
 }
 
-fn is_reparse_or_symlink(path: &Path) -> bool {
+pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
@@ -284,7 +284,7 @@ pub(crate) fn any_excluded_under_dirs(dirs: &[PathBuf], excluded: &HashSet<Strin
         .any(|k| prefixes.iter().any(|p| k.starts_with(p)))
 }
 
-fn file_inspect_item(path: &Path, bytes: u64, note: Option<String>) -> InspectItem {
+pub(crate) fn file_inspect_item(path: &Path, bytes: u64, note: Option<String>) -> InspectItem {
     let title = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -314,6 +314,68 @@ fn file_inspect_item(path: &Path, bytes: u64, note: Option<String>) -> InspectIt
 /// (such as `Defender\Support` and `Windows\Panther`) so Windows deletes them
 /// cleanly on next startup before services lock them.
 /// Returns `(freed_now_bytes, scheduled_bytes, scheduled_count)`.
+/// Schedules still-locked files inside safe temp/log/cache directories for deletion
+/// on the next reboot via Windows `MoveFileExW` (`MOVEFILE_DELAY_UNTIL_REBOOT`).
+/// Returns `(scheduled_bytes, scheduled_count)`.
+pub(crate) fn schedule_locked_files_on_reboot(
+    dirs: &[PathBuf],
+    excluded: &HashSet<String>,
+) -> (u64, usize) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut already_scheduled = existing_pending_reboot_deletions();
+        let mut scheduled_bytes = 0u64;
+        let mut scheduled_count = 0usize;
+
+        for root in dirs {
+            if !root.exists() || is_reparse_or_symlink(root) {
+                continue;
+            }
+            let mut stack = vec![root.clone()];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if is_reparse_or_symlink(&p) {
+                        continue;
+                    }
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_dir() {
+                        stack.push(p);
+                    } else if ft.is_file() {
+                        let norm = path_exclusion_key(&p);
+                        if !excluded.is_empty() && excluded.contains(&norm) {
+                            continue;
+                        }
+                        let len = fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        if already_scheduled.contains(&norm) {
+                            scheduled_bytes = scheduled_bytes.saturating_add(len);
+                            scheduled_count = scheduled_count.saturating_add(1);
+                            continue;
+                        }
+                        if schedule_file_delete_on_reboot(&p) {
+                            already_scheduled.insert(norm);
+                            scheduled_bytes = scheduled_bytes.saturating_add(len);
+                            scheduled_count = scheduled_count.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        (scheduled_bytes, scheduled_count)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (dirs, excluded);
+        (0, 0)
+    }
+}
+
 fn clean_or_schedule_on_reboot_filtered(
     dirs: &[PathBuf],
     excluded: &HashSet<String>,
@@ -378,18 +440,22 @@ fn clean_or_schedule_on_reboot_filtered(
     }
 }
 
-fn system_drive() -> String {
+pub(crate) fn system_drive() -> String {
     std::env::var("SystemDrive")
         .ok()
         .filter(|s| s.len() >= 2 && s.ends_with(':'))
         .unwrap_or_else(|| "C:".to_string())
 }
 
-fn windows_dir() -> PathBuf {
+pub(crate) fn windows_dir() -> PathBuf {
     std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+pub(crate) fn user_profile() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(PathBuf::from)
 }
 
 pub(crate) fn local_app_data() -> Option<PathBuf> {
@@ -406,7 +472,7 @@ pub(crate) fn program_data() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
 }
 
-fn program_files() -> PathBuf {
+pub(crate) fn program_files() -> PathBuf {
     std::env::var_os("ProgramFiles")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
@@ -416,6 +482,23 @@ pub(crate) fn program_files_x86() -> PathBuf {
     std::env::var_os("ProgramFiles(x86)")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"))
+}
+
+pub(crate) fn remove_file_clearing_readonly(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(path, perms);
+                    return fs::remove_file(path);
+                }
+            }
+            Err(first_err)
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -618,7 +701,7 @@ fn clean_dir_inner(
             let size = fs::symlink_metadata(&entry_path)
                 .map(|m| m.len())
                 .unwrap_or(0);
-            match fs::remove_file(&entry_path) {
+            match remove_file_clearing_readonly(&entry_path) {
                 Ok(()) => {
                     *freed_bytes = freed_bytes.saturating_add(size);
                     *deleted_files = deleted_files.saturating_add(1);
@@ -901,12 +984,17 @@ impl FolderCleanupTweak {
 
 impl Tweak for FolderCleanupTweak {
     fn meta(&self) -> TweakMetadata {
+        let section = if self.id == "cleanup_inet_cache" {
+            CleanupSection::Internet
+        } else {
+            CleanupSection::System
+        };
         TweakMetadata {
             id: self.id,
             name: self.name,
             name_en: self.name_en,
             category: TweakCategory::Cleanup,
-            section: CleanupSection::System,
+            section,
             risk: self.risk,
             description: self.description,
             description_en: self.description_en,
@@ -916,6 +1004,11 @@ impl Tweak for FolderCleanupTweak {
             conflicts_with: &[],
             folder_path: self.primary_path(),
             safe_for_select_all: self.risk == RiskLevel::Safe,
+            min_preset: if self.risk == RiskLevel::Safe {
+                CleanupPreset::Safe
+            } else {
+                CleanupPreset::Aggressive
+            },
             hide_when_unavailable: self.hide_when_unavailable,
             reversible: false,
         }
@@ -1000,6 +1093,16 @@ impl Tweak for FolderCleanupTweak {
             return Err(err);
         }
 
+        let mut scheduled_reboot = 0usize;
+        if skipped_files > 0
+            && matches!(self.id, "cleanup_user_temp" | "cleanup_windows_temp")
+        {
+            let existing_owned: Vec<PathBuf> =
+                self.paths.iter().filter(|p| p.exists()).cloned().collect();
+            let (_, sched_cnt) = schedule_locked_files_on_reboot(&existing_owned, excluded);
+            scheduled_reboot = sched_cnt;
+        }
+
         let mut msg = if deleted_files > 0 {
             format!(
                 "удалено {} ф., освобождено {}",
@@ -1011,7 +1114,9 @@ impl Tweak for FolderCleanupTweak {
         } else {
             "уже чисто".to_string()
         };
-        if skipped_files > 0 && freed_bytes == 0 {
+        if scheduled_reboot > 0 {
+            msg.push_str(&format!(" (на перезагрузку: {scheduled_reboot})"));
+        } else if skipped_files > 0 && freed_bytes == 0 {
             msg.push_str(&format!(" (пропущено занятых: {skipped_files})"));
         }
 
@@ -1095,6 +1200,11 @@ impl Tweak for CleanmgrCleanupTweak {
             conflicts_with: &[],
             folder_path: self.folder_path.clone(),
             safe_for_select_all: self.risk == RiskLevel::Safe,
+            min_preset: if self.risk == RiskLevel::Safe {
+                CleanupPreset::Safe
+            } else {
+                CleanupPreset::Aggressive
+            },
             hide_when_unavailable: self.hide_when_zero,
             reversible: false,
         }
@@ -1312,6 +1422,7 @@ impl Tweak for RecycleBinCleanupTweak {
             conflicts_with: &[],
             folder_path: Some(PathBuf::from("shell:RecycleBinFolder")),
             safe_for_select_all: false,
+            min_preset: CleanupPreset::Aggressive,
             hide_when_unavailable: false,
             reversible: false,
         }
@@ -1373,7 +1484,7 @@ impl Tweak for DnsFlushTweak {
             name: "Сброс кэша DNS",
             name_en: "Flush DNS Cache",
             category: TweakCategory::Cleanup,
-            section: CleanupSection::System,
+            section: CleanupSection::Internet,
             risk: RiskLevel::Safe,
             description: "Очищает локальный кэш DNS Windows (ipconfig /flushdns). Помогает, если сайты открываются по устаревшим адресам.",
             description_en: "Clears Windows' local DNS resolver cache (ipconfig /flushdns). Helpful when websites resolve to stale addresses.",
@@ -1383,6 +1494,7 @@ impl Tweak for DnsFlushTweak {
             conflicts_with: &[],
             folder_path: None,
             safe_for_select_all: true,
+            min_preset: CleanupPreset::Safe,
             hide_when_unavailable: false,
             reversible: false,
         }
@@ -1561,6 +1673,7 @@ impl Tweak for SystemLogsCleanupTweak {
             conflicts_with: &[],
             folder_path: Some(windows_dir().join("Logs")),
             safe_for_select_all: true,
+            min_preset: CleanupPreset::Safe,
             hide_when_unavailable: false,
             reversible: false,
         }
@@ -1653,6 +1766,7 @@ impl Tweak for EventLogsCleanupTweak {
             conflicts_with: &[],
             folder_path: None,
             safe_for_select_all: false,
+            min_preset: CleanupPreset::Aggressive,
             hide_when_unavailable: false,
             reversible: false,
         }
@@ -1725,6 +1839,7 @@ impl Tweak for RestorePointsCleanupTweak {
             conflicts_with: &[],
             folder_path: None,
             safe_for_select_all: false,
+            min_preset: CleanupPreset::Aggressive,
             hide_when_unavailable: false,
             reversible: false,
         }
@@ -1836,6 +1951,7 @@ impl Tweak for EnableTrimTweak {
             conflicts_with: &[],
             folder_path: None,
             safe_for_select_all: false,
+            min_preset: CleanupPreset::Safe,
             hide_when_unavailable: false,
             reversible: true,
         }
@@ -1951,6 +2067,13 @@ pub fn cleanup_tweaks() -> Vec<Arc<dyn Tweak>> {
         nvidia_cache_paths.push(l.join("NVIDIA").join("DXCache"));
         nvidia_cache_paths.push(l.join("NVIDIA").join("GLCache"));
         nvidia_cache_paths.push(l.join("NVIDIA Corporation").join("NV_Cache"));
+    }
+    if let Some(up) = user_profile() {
+        let local_low = up.join("AppData").join("LocalLow").join("NVIDIA");
+        nvidia_cache_paths.push(local_low.join("DXCache"));
+        nvidia_cache_paths.push(local_low.join("GLCache"));
+        nvidia_cache_paths.push(local_low.join("PerDriverVersion").join("DXCache"));
+        nvidia_cache_paths.push(local_low.join("PerDriverVersion").join("GLCache"));
     }
     let nvidia_backup_paths = vec![
         sys_drive_root.join("NVIDIA"),

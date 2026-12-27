@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::i18n::Language;
 use crate::tweaks::cleanup::list_fixed_drives;
 use crate::tweaks::{
-    format_bytes, ApplyReport, CleanupSection, RiskLevel, Tweak, TweakCategory, TweakMetadata,
-    TweakStatus,
+    format_bytes, ApplyReport, CleanupPreset, CleanupSection, RiskLevel, Tweak, TweakCategory,
+    TweakMetadata, TweakStatus,
 };
 
 #[cfg(target_os = "windows")]
@@ -135,6 +135,23 @@ impl RegTarget {
         };
         let (ru, en) = if loc_lower.contains("openwithlist") || loc_lower.contains("fileexts") {
             ("Ассоциации типов файлов", "File type associations")
+        } else if loc_lower.contains("runmru")
+            || loc_lower.contains("typedpaths")
+            || loc_lower.contains("wordwheelquery")
+            || loc_lower.contains("lastvisitedpidlmru")
+            || loc_lower.contains("recent file list")
+            || loc_lower.contains("archistory")
+            || loc_lower.contains("dialogedithistory")
+            || loc_lower.contains("applets\\regedit")
+            || loc_lower.contains("direct3d\\mostrecentapplication")
+            || loc_lower.contains("7-zip\\fm")
+        {
+            ("История MRU", "MRU history")
+        } else if loc_lower.contains("windows nt\\currentversion\\fonts")
+            || loc_lower.contains("appevents\\schemes\\apps")
+            || loc_lower.contains("contextmenuhandlers")
+        {
+            ("Шрифты / Звуки / ShellEx", "Fonts / Sounds / ShellEx")
         } else if loc_lower.contains("opensavepidlmru") {
             ("Ранее открытые файлы", "Recently opened files")
         } else if loc_lower.contains("muicache") {
@@ -1035,6 +1052,8 @@ pub enum RegistryScanKind {
     FirewallRules,
     InvalidComActiveX,
     InvalidDocTypes,
+    ExplorerAppMru,
+    FontsSoundsShellEx,
 }
 
 #[cfg(target_os = "windows")]
@@ -1588,6 +1607,275 @@ fn scan_document_types(fixed: &HashSet<char>, out: &mut Vec<RegTarget>) {
     scan_local_settings_muicache_dir(r"Local Settings\MuiCache", 0, fixed, &mut seen, out);
 }
 
+#[cfg(target_os = "windows")]
+fn scan_explorer_app_mru(out: &mut Vec<RegTarget>) {
+    let mut seen = HashSet::new();
+    let mru_keys = [
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\WordWheelQuery",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\LastVisitedPidlMRU",
+        r"Software\Microsoft\Windows\CurrentVersion\Applets\Paint\Recent File List",
+        r"Software\Microsoft\Windows\CurrentVersion\Applets\Wordpad\Recent File List",
+        r"Software\WinRAR\ArcHistory",
+        r"Software\WinRAR\DialogEditHistory",
+    ];
+    for key_path in mru_keys {
+        let Some(key) = open_key_ro("HKCU", key_path, false) else {
+            continue;
+        };
+        for (val_name, raw) in key.enum_values().flatten() {
+            if val_name.is_empty()
+                || val_name.eq_ignore_ascii_case("MRUList")
+                || val_name.eq_ignore_ascii_case("MRUListEx")
+            {
+                continue;
+            }
+            let target = RegTarget::DeleteValue {
+                hive: "HKCU",
+                key_path: key_path.to_string(),
+                wow32: false,
+                value_name: val_name.clone(),
+                est_bytes: (val_name.len() + raw.bytes.len()) as u64,
+                preview: val_name,
+            };
+            if seen.insert(target.unique_key()) {
+                out.push(target);
+            }
+        }
+    }
+
+    let single_values: &[(&str, &str)] = &[
+        (
+            r"Software\Microsoft\Windows\CurrentVersion\Applets\Regedit",
+            "LastKey",
+        ),
+        (
+            r"Software\Microsoft\Direct3D\MostRecentApplication",
+            "Name",
+        ),
+        (r"Software\7-Zip\FM", "FolderHistory"),
+        (r"Software\7-Zip\FM", "CopyHistory"),
+    ];
+    for &(key_path, val_name) in single_values {
+        let Some(key) = open_key_ro("HKCU", key_path, false) else {
+            continue;
+        };
+        if let Ok(raw) = key.get_raw_value(val_name) {
+            if raw.bytes.is_empty() {
+                continue;
+            }
+            let target = RegTarget::DeleteValue {
+                hive: "HKCU",
+                key_path: key_path.to_string(),
+                wow32: false,
+                value_name: val_name.to_string(),
+                est_bytes: (val_name.len() + raw.bytes.len()) as u64,
+                preview: format!("{key_path}\\{val_name}"),
+            };
+            if seen.insert(target.unique_key()) {
+                out.push(target);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn expand_win_env_simple(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches('"').to_string();
+    for (var, env) in [
+        ("%SystemRoot%", "SystemRoot"),
+        ("%WinDir%", "WINDIR"),
+        ("%ProgramFiles(x86)%", "ProgramFiles(x86)"),
+        ("%ProgramFiles%", "ProgramFiles"),
+        ("%ProgramData%", "ProgramData"),
+        ("%LOCALAPPDATA%", "LOCALAPPDATA"),
+        ("%APPDATA%", "APPDATA"),
+        ("%USERPROFILE%", "USERPROFILE"),
+    ] {
+        if let Some(val) = std::env::var_os(env) {
+            let val_s = val.to_string_lossy();
+            let low_s = s.to_ascii_lowercase();
+            let low_v = var.to_ascii_lowercase();
+            if let Some(pos) = low_s.find(&low_v) {
+                s.replace_range(pos..pos + var.len(), &val_s);
+            }
+        }
+    }
+    s
+}
+
+#[cfg(target_os = "windows")]
+fn is_guid_string(s: &str) -> bool {
+    let t = s.trim();
+    t.len() == 38
+        && t.starts_with('{')
+        && t.ends_with('}')
+        && t.chars().all(|c| c.is_ascii_hexdigit() || c == '-' || c == '{' || c == '}')
+}
+
+#[cfg(target_os = "windows")]
+fn scan_fonts_sounds_shellex(fixed: &HashSet<char>, out: &mut Vec<RegTarget>) {
+    let mut seen = HashSet::new();
+    let win_fonts = crate::tweaks::cleanup::windows_dir().join("Fonts");
+
+    // 1. Missing Fonts in HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts
+    let fonts_key_path = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts";
+    if let Some(key) = open_key_ro("HKLM", fonts_key_path, false) {
+        for (val_name, raw) in key.enum_values().flatten() {
+            if val_name.is_empty() {
+                continue;
+            }
+            let Ok(val_str) = key.get_value::<String, _>(&val_name) else {
+                continue;
+            };
+            let trimmed = val_str.trim().trim_matches('"');
+            let low = trimmed.to_ascii_lowercase();
+            if !(low.ends_with(".ttf")
+                || low.ends_with(".otf")
+                || low.ends_with(".ttc")
+                || low.ends_with(".fon"))
+            {
+                continue;
+            }
+            let missing = if trimmed.len() >= 3
+                && trimmed.as_bytes()[1] == b':'
+                && trimmed.as_bytes()[2] == b'\\'
+            {
+                let drive = (trimmed.as_bytes()[0] as char).to_ascii_uppercase();
+                fixed.contains(&drive)
+                    && !is_protected_system_path(&low)
+                    && !Path::new(trimmed).exists()
+            } else if !trimmed.contains('\\') && !trimmed.contains('/') {
+                !win_fonts.join(trimmed).exists()
+            } else {
+                false
+            };
+            if missing {
+                let target = RegTarget::DeleteValue {
+                    hive: "HKLM",
+                    key_path: fonts_key_path.to_string(),
+                    wow32: false,
+                    value_name: val_name.clone(),
+                    est_bytes: (val_name.len() + raw.bytes.len()) as u64,
+                    preview: format!("{val_name} -> {trimmed}"),
+                };
+                if seen.insert(target.unique_key()) {
+                    out.push(target);
+                }
+            }
+        }
+    }
+
+    // 2. Missing Sound Events (.wav) in HKCU\AppEvents\Schemes\Apps
+    let apps_root = r"AppEvents\Schemes\Apps";
+    if let Some(apps_key) = open_key_ro("HKCU", apps_root, false) {
+        for app_name in apps_key.enum_keys().flatten() {
+            let app_path = format!(r"{apps_root}\{app_name}");
+            let Some(app_key) = open_key_ro("HKCU", &app_path, false) else {
+                continue;
+            };
+            for evt_name in app_key.enum_keys().flatten() {
+                for state in [".Current", ".Default"] {
+                    let st_path = format!(r"{app_path}\{evt_name}\{state}");
+                    let Some(st_key) = open_key_ro("HKCU", &st_path, false) else {
+                        continue;
+                    };
+                    let Ok(val_str) = st_key.get_value::<String, _>("") else {
+                        continue;
+                    };
+                    let expanded = expand_win_env_simple(&val_str);
+                    let low = expanded.to_ascii_lowercase();
+                    if !low.ends_with(".wav")
+                        || expanded.len() < 4
+                        || expanded.as_bytes()[1] != b':'
+                        || expanded.as_bytes()[2] != b'\\'
+                    {
+                        continue;
+                    }
+                    let drive = (expanded.as_bytes()[0] as char).to_ascii_uppercase();
+                    if fixed.contains(&drive)
+                        && !is_protected_system_path(&low)
+                        && !Path::new(&expanded).exists()
+                    {
+                        let target = RegTarget::DeleteValue {
+                            hive: "HKCU",
+                            key_path: st_path.clone(),
+                            wow32: false,
+                            value_name: String::new(),
+                            est_bytes: expanded.len() as u64,
+                            preview: format!("{app_name}\\{evt_name} -> {expanded}"),
+                        };
+                        if seen.insert(target.unique_key()) {
+                            out.push(target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Broken ShellEx ContextMenuHandlers whose CLSID points to a missing non-system DLL/EXE
+    let classes_roots = [
+        ("HKCU", r"Software\Classes"),
+        ("HKLM", r"SOFTWARE\Classes"),
+    ];
+    let shellex_suffixes = [
+        r"*\shellex\ContextMenuHandlers",
+        r"Directory\shellex\ContextMenuHandlers",
+        r"Directory\Background\shellex\ContextMenuHandlers",
+        r"Folder\shellex\ContextMenuHandlers",
+    ];
+    for &(hive, classes_base) in &classes_roots {
+        for suffix in shellex_suffixes {
+            let parent_path = format!(r"{classes_base}\{suffix}");
+            let Some(parent_key) = open_key_ro(hive, &parent_path, false) else {
+                continue;
+            };
+            for handler_name in parent_key.enum_keys().flatten() {
+                let handler_path = format!(r"{parent_path}\{handler_name}");
+                let Some(h_key) = open_key_ro(hive, &handler_path, false) else {
+                    continue;
+                };
+                let Ok(clsid_raw) = h_key.get_value::<String, _>("") else {
+                    continue;
+                };
+                let clsid = clsid_raw.trim();
+                if !is_guid_string(clsid) {
+                    continue;
+                }
+                let inproc_sub = format!(r"CLSID\{clsid}\InprocServer32");
+                let Some(inproc_key) = open_key_ro("HKCR", &inproc_sub, false) else {
+                    continue;
+                };
+                let Ok(dll_raw) = inproc_key.get_value::<String, _>("") else {
+                    continue;
+                };
+                let Some(cand) = extract_candidate_local_path_for_view(&dll_raw, false, fixed) else {
+                    continue;
+                };
+                let low = cand.to_ascii_lowercase();
+                if !(low.ends_with(".dll") || low.ends_with(".exe") || low.ends_with(".ocx")) {
+                    continue;
+                }
+                if !Path::new(&cand).exists() {
+                    let target = RegTarget::DeleteKey {
+                        hive,
+                        parent_path: parent_path.clone(),
+                        subkey_name: handler_name.clone(),
+                        wow32: false,
+                        est_bytes: (handler_name.len() + cand.len()) as u64,
+                        preview: format!("{handler_name} ({clsid}) -> {cand}"),
+                    };
+                    if seen.insert(target.unique_key()) {
+                        out.push(target);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn scan_registry_kind(kind: RegistryScanKind) -> Vec<RegTarget> {
     let mut targets = Vec::new();
     #[cfg(target_os = "windows")]
@@ -1693,6 +1981,12 @@ pub fn scan_registry_kind(kind: RegistryScanKind) -> Vec<RegTarget> {
             RegistryScanKind::InvalidDocTypes => {
                 scan_document_types(&fixed, &mut targets);
             }
+            RegistryScanKind::ExplorerAppMru => {
+                scan_explorer_app_mru(&mut targets);
+            }
+            RegistryScanKind::FontsSoundsShellEx => {
+                scan_fonts_sounds_shellex(&fixed, &mut targets);
+            }
         }
         targets.retain(can_delete_reg_target);
     }
@@ -1712,6 +2006,8 @@ pub fn kind_for_tweak_id(id: &str) -> Option<RegistryScanKind> {
         "reg_firewall_rules" => Some(RegistryScanKind::FirewallRules),
         "reg_invalid_com_activex" => Some(RegistryScanKind::InvalidComActiveX),
         "reg_invalid_doc_types" => Some(RegistryScanKind::InvalidDocTypes),
+        "reg_explorer_app_mru" => Some(RegistryScanKind::ExplorerAppMru),
+        "reg_fonts_sounds_shellex" => Some(RegistryScanKind::FontsSoundsShellEx),
         _ => None,
     }
 }
@@ -1807,6 +2103,11 @@ impl Tweak for RegistryCleanupTweak {
             conflicts_with: &[],
             folder_path: None,
             safe_for_select_all: false,
+            min_preset: if self.risk == RiskLevel::Safe {
+                CleanupPreset::Safe
+            } else {
+                CleanupPreset::Aggressive
+            },
             hide_when_unavailable: false,
             reversible: true,
         }
@@ -1923,6 +2224,28 @@ pub fn registry_cleanup_tweaks() -> Vec<Arc<dyn Tweak>> {
             warning: "Высокий риск! Изменяет ассоциации файлов в HKCU/HKLM\\Classes и записи кэша MuiCache. Удаление из MuiCache безопасно (сам файл tzres.dll не затрагивается), но Windows может заново создать эти записи при открытии «Дата и время». Перед удалением сохраняется встроенный бэкап.",
             warning_en: "High risk! Modifies HKCU/HKLM\\Classes file associations and MuiCache entries. Removing MuiCache entries is safe (tzres.dll itself is untouched), though Windows may regenerate them when Date & Time is opened. A built-in backup is saved before deletion.",
             kind: RegistryScanKind::InvalidDocTypes,
+        }),
+        Arc::new(RegistryCleanupTweak {
+            id: "reg_explorer_app_mru",
+            name: "История поиска и MRU (Проводник и приложения)",
+            name_en: "Search & App MRU History (Explorer & Apps)",
+            risk: RiskLevel::Caution,
+            description: "Очищает списки последних путей и истории команд Проводника и популярных утилит: RunMRU, TypedPaths, WordWheelQuery, LastVisitedPidlMRU, Paint/WordPad, WinRAR, Direct3D, RegEdit LastKey и 7-Zip (FolderHistory/CopyHistory без сброса панелей).",
+            description_en: "Clears recent paths and command histories from Explorer and common tools: RunMRU, TypedPaths, WordWheelQuery, LastVisitedPidlMRU, Paint/WordPad, WinRAR, Direct3D, RegEdit LastKey, and 7-Zip (FolderHistory/CopyHistory only).",
+            warning: "Очистит историю ввода путей и поиска в Проводнике и диалогах. Перед удалением сохраняется встроенный бэкап.",
+            warning_en: "Clears typed paths and search history in Explorer and dialogs. Automatically backed up before deletion.",
+            kind: RegistryScanKind::ExplorerAppMru,
+        }),
+        Arc::new(RegistryCleanupTweak {
+            id: "reg_fonts_sounds_shellex",
+            name: "Битые шрифты, звуки и контекстное меню (ShellEx)",
+            name_en: "Missing Fonts, Sounds & ShellEx Handlers",
+            risk: RiskLevel::Caution,
+            description: "Ищет в реестре удалённые шрифты (Fonts), отсутствующие звуковые файлы событий (.wav) и сломанные обработчики правого клика Проводника (shellex\\ContextMenuHandlers), ссылающиеся на отсутствующие сторонние DLL.",
+            description_en: "Finds missing font entries, missing sound event .wav files, and broken Explorer context menu handlers (shellex\\ContextMenuHandlers) pointing to missing third-party DLLs.",
+            warning: "Системные компоненты Windows защищены; проверяются только явные локальные пути. Перед удалением создаётся встроенный бэкап.",
+            warning_en: "Windows system handlers are protected; only explicit local paths are checked. Automatically backed up beforehand.",
+            kind: RegistryScanKind::FontsSoundsShellEx,
         }),
     ]
 }
@@ -2280,6 +2603,8 @@ mod tests {
             ("FirewallRules", RegistryScanKind::FirewallRules),
             ("InvalidComActiveX", RegistryScanKind::InvalidComActiveX),
             ("InvalidDocTypes", RegistryScanKind::InvalidDocTypes),
+            ("ExplorerAppMru", RegistryScanKind::ExplorerAppMru),
+            ("FontsSoundsShellEx", RegistryScanKind::FontsSoundsShellEx),
         ];
 
         for (label, kind) in kinds {
