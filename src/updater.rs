@@ -1,8 +1,10 @@
-use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::cmp::Ordering;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
@@ -11,6 +13,10 @@ use serde_json::Value;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_REPO: &str = "trx7111/TrixWinTweaker";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/trx7111/TrixWinTweaker/releases";
+const POST_UPDATE_VERIFY_PREFIX: &str = "--post-update-verify=";
+const MIN_RELEASE_EXE_BYTES: u64 = 1024 * 1024;
+
+static POST_UPDATE_EVENT_NAME: OnceLock<Option<String>> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -22,6 +28,7 @@ pub struct ReleaseInfo {
     pub download_url: Option<String>,
     pub asset_size: u64,
     pub sha256_digest: Option<String>,
+    pub sha256_asset_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,32 +57,153 @@ pub enum UpdateUiState {
     Error(String),
 }
 
-/// Parses a semantic version tag like `"v0.16.0"`, `"0.16.0"`, or `"v0.16.0-beta.1"`.
-/// Returns `(major, minor, patch)`.
-pub fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
-    let trimmed = tag.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
-    Some((major, minor, patch))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreReleaseId {
+    Numeric(u64),
+    AlphaNum(String),
 }
 
-/// Returns `true` if `remote` represents a strictly newer stable version than `current`.
+impl Ord for PreReleaseId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (PreReleaseId::Numeric(a), PreReleaseId::Numeric(b)) => a.cmp(b),
+            (PreReleaseId::AlphaNum(a), PreReleaseId::AlphaNum(b)) => a.cmp(b),
+            // SemVer 2.0.0 §11.4.3: Numeric identifiers always have lower precedence than non-numeric.
+            (PreReleaseId::Numeric(_), PreReleaseId::AlphaNum(_)) => Ordering::Less,
+            (PreReleaseId::AlphaNum(_), PreReleaseId::Numeric(_)) => Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    pub prerelease: Vec<PreReleaseId>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                (true, true) => Ordering::Equal,
+                // SemVer 2.0.0 §11.3: Normal version has higher precedence than a pre-release version.
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.prerelease.cmp(&other.prerelease),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Strictly parses a semantic version tag like `"v0.16.0"`, `"0.16.0"`, `"v0.17.0-beta.1"`, or `"1.0.0-rc.2+build.5"`.
+pub fn parse_semver_full(tag: &str) -> Option<SemVer> {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if without_v.is_empty() {
+        return None;
+    }
+
+    let (ver_and_pre, build_meta) = match without_v.split_once('+') {
+        Some((left, right)) => (left, Some(right)),
+        None => (without_v, None),
+    };
+    if let Some(meta) = build_meta {
+        if meta.is_empty()
+            || meta
+                .split('.')
+                .any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        {
+            return None;
+        }
+    }
+
+    let (core, pre_opt) = match ver_and_pre.split_once('-') {
+        Some((left, right)) => (left, Some(right)),
+        None => (ver_and_pre, None),
+    };
+
+    let mut parts = core.split('.');
+    let parse_num = |s: &str| -> Option<u32> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u32>().ok()
+    };
+    let major = parse_num(parts.next()?)?;
+    let minor = parse_num(parts.next()?)?;
+    let patch = parse_num(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let mut prerelease = Vec::new();
+    if let Some(pre_str) = pre_opt {
+        if pre_str.is_empty() {
+            return None;
+        }
+        for seg in pre_str.split('.') {
+            if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return None;
+            }
+            if seg.bytes().all(|b| b.is_ascii_digit()) {
+                prerelease.push(PreReleaseId::Numeric(seg.parse::<u64>().ok()?));
+            } else {
+                prerelease.push(PreReleaseId::AlphaNum(seg.to_ascii_lowercase()));
+            }
+        }
+    }
+
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+/// Parses `(major, minor, patch)` from a semantic version tag.
+#[allow(dead_code)]
+pub fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
+    parse_semver_full(tag).map(|v| (v.major, v.minor, v.patch))
+}
+
+/// Compares two semantic versions according to SemVer 2.0.0 §11.
+#[allow(dead_code)]
+pub fn compare_semver(a: &str, b: &str) -> Option<Ordering> {
+    Some(parse_semver_full(a)?.cmp(&parse_semver_full(b)?))
+}
+
+/// Returns `true` if `remote` is an eligible newer update for `current`.
+/// Stable installations never auto-upgrade to pre-release (beta/rc) builds;
+/// pre-release installations can upgrade to newer pre-releases or stable builds.
 pub fn is_newer_version(current: &str, remote: &str) -> bool {
-    let remote_trimmed = remote.trim().trim_start_matches(['v', 'V']);
-    let is_prerelease = remote_trimmed.contains('-');
-    let (Some(cur), Some(rem)) = (parse_semver(current), parse_semver(remote)) else {
+    let (Some(cur), Some(rem)) = (parse_semver_full(current), parse_semver_full(remote)) else {
         return false;
     };
-    if rem > cur {
-        return true;
+    if cur.prerelease.is_empty() && !rem.prerelease.is_empty() {
+        return false;
     }
-    if rem == cur && !is_prerelease && current.contains('-') {
-        return true;
-    }
-    false
+    rem > cur
 }
 
 /// Parses `(host, port, path_and_query)` from an HTTPS URL.
@@ -141,6 +269,7 @@ pub fn parse_github_release_json(current_version: &str, body: &str) -> Result<Up
     let mut download_url = None;
     let mut asset_size = 0u64;
     let mut sha256_digest = None;
+    let mut sha256_asset_url = None;
 
     if let Some(assets) = val.get("assets").and_then(Value::as_array) {
         let chosen = assets
@@ -170,8 +299,24 @@ pub fn parse_github_release_json(current_version: &str, body: &str) -> Result<Up
                 .and_then(Value::as_str)
                 .and_then(|d| d.strip_prefix("sha256:"))
                 .map(|h| h.trim().to_ascii_lowercase())
-                .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
+                .filter(|h| is_valid_sha256_hex(h));
         }
+
+        sha256_asset_url = assets
+            .iter()
+            .find(|a| {
+                a.get("name")
+                    .and_then(Value::as_str)
+                    .map(|n| {
+                        let low = n.to_ascii_lowercase();
+                        low == "sha256sums.txt"
+                            || low == "trixwintweaker.exe.sha256"
+                            || low.ends_with(".sha256")
+                    })
+                    .unwrap_or(false)
+            })
+            .and_then(|a| a.get("browser_download_url").and_then(Value::as_str))
+            .map(str::to_string);
     }
 
     Ok(UpdateCheckResult::UpdateAvailable(ReleaseInfo {
@@ -183,7 +328,193 @@ pub fn parse_github_release_json(current_version: &str, body: &str) -> Result<Up
         download_url,
         asset_size,
         sha256_digest,
+        sha256_asset_url,
     }))
+}
+
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn parse_sha256_from_checksum_text(text: &str, target_filename: &str) -> Option<String> {
+    let target_low = target_filename.to_ascii_lowercase();
+    let mut single_line_hash: Option<String> = None;
+    let mut non_empty_lines = 0usize;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        non_empty_lines += 1;
+        let mut tokens = trimmed.split_whitespace();
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        if !is_valid_sha256_hex(first) {
+            continue;
+        }
+        let hash = first.to_ascii_lowercase();
+        let rest = tokens.next().map(|f| f.trim_start_matches('*').to_ascii_lowercase());
+        match rest {
+            Some(ref fname) if fname == &target_low || fname.ends_with(&format!("/{target_low}")) || fname.ends_with(&format!("\\{target_low}")) => {
+                return Some(hash);
+            }
+            None if non_empty_lines == 1 => {
+                single_line_hash = Some(hash);
+            }
+            _ => {}
+        }
+    }
+    if non_empty_lines == 1 {
+        single_line_hash
+    } else {
+        None
+    }
+}
+
+/// Validates PE executable headers (DOS MZ + `e_lfanew` + `PE\0\0` + COFF machine/characteristics +
+/// OptionalHeader magic) by streaming only the header bytes without loading the full binary into RAM.
+pub fn validate_pe_file(path: &Path) -> Result<(), String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("Не удалось открыть файл обновления для проверки PE: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Не удалось прочитать метаданные файла обновления: {e}"))?
+        .len();
+    if file_len < 128 {
+        return Err("Файл слишком мал для корректного PE-исполняемого файла".to_string());
+    }
+
+    let mut dos = [0u8; 64];
+    file.read_exact(&mut dos)
+        .map_err(|e| format!("Не удалось прочитать DOS-заголовок: {e}"))?;
+    if &dos[0..2] != b"MZ" {
+        return Err("Отсутствует сигнатура MZ — файл не является PE-исполняемым".to_string());
+    }
+
+    let e_lfanew = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if e_lfanew < 64 {
+        return Err("Некорректное смещение PE-заголовка (e_lfanew < 64)".to_string());
+    }
+    let header_end = e_lfanew
+        .checked_add(26)
+        .ok_or_else(|| "Переполнение смещения PE-заголовка".to_string())?;
+    if header_end > file_len {
+        return Err("Смещение PE-заголовка выходит за пределы файла".to_string());
+    }
+
+    file.seek(SeekFrom::Start(e_lfanew))
+        .map_err(|e| format!("Не удалось перейти к PE-заголовку: {e}"))?;
+    let mut pe = [0u8; 26];
+    file.read_exact(&mut pe)
+        .map_err(|e| format!("Не удалось прочитать PE-заголовок: {e}"))?;
+    if &pe[0..4] != b"PE\0\0" {
+        return Err("Отсутствует сигнатура PE\\0\\0 — повреждённый исполняемый файл".to_string());
+    }
+
+    let machine = u16::from_le_bytes([pe[4], pe[5]]);
+    let num_sections = u16::from_le_bytes([pe[6], pe[7]]);
+    let size_opt = u16::from_le_bytes([pe[20], pe[21]]);
+    let characteristics = u16::from_le_bytes([pe[22], pe[23]]);
+    let opt_magic = u16::from_le_bytes([pe[24], pe[25]]);
+
+    let (expected_machine, expected_magic) = if cfg!(target_arch = "x86_64") {
+        (0x8664u16, 0x020Bu16)
+    } else if cfg!(target_arch = "x86") {
+        (0x014Cu16, 0x010Bu16)
+    } else if cfg!(target_arch = "aarch64") {
+        (0xAA64u16, 0x020Bu16)
+    } else {
+        (machine, opt_magic)
+    };
+
+    if machine != expected_machine {
+        return Err(format!(
+            "Несовместимая архитектура PE (0x{machine:04X}, ожидалась 0x{expected_machine:04X})"
+        ));
+    }
+    if num_sections == 0 {
+        return Err("PE-файл не содержит ни одной секции".to_string());
+    }
+    if size_opt < 96 {
+        return Err("Некорректный размер OptionalHeader в PE-файле".to_string());
+    }
+    const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;
+    const IMAGE_FILE_DLL: u16 = 0x2000;
+    if (characteristics & IMAGE_FILE_EXECUTABLE_IMAGE) == 0 {
+        return Err("PE-файл не помечен как исполняемый образ".to_string());
+    }
+    if (characteristics & IMAGE_FILE_DLL) != 0 {
+        return Err("Загруженный PE-файл является DLL вместо EXE".to_string());
+    }
+    if opt_magic != expected_magic {
+        return Err(format!(
+            "Некорректный формат OptionalHeader (0x{opt_magic:04X})"
+        ));
+    }
+    let opt_end = e_lfanew
+        .checked_add(24)
+        .and_then(|v| v.checked_add(size_opt as u64))
+        .ok_or_else(|| "Переполнение размера PE-заголовков".to_string())?;
+    if opt_end > file_len {
+        return Err("PE-заголовки обрезаны (файл повреждён)".to_string());
+    }
+    Ok(())
+}
+
+/// Verifies exact file size, PE structure, mandatory SHA-256 digest, and Authenticode integrity.
+pub fn verify_downloaded_artifact(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: Option<&str>,
+    min_size: u64,
+) -> Result<(), String> {
+    let actual_size = fs::metadata(path)
+        .map_err(|e| format!("Не удалось проверить размер загруженного файла: {e}"))?
+        .len();
+    if actual_size < min_size {
+        return Err(format!(
+            "Загруженный файл слишком мал ({actual_size} байт, минимум {min_size}) — обновление отменено"
+        ));
+    }
+    if expected_size > 0 && actual_size != expected_size {
+        return Err(format!(
+            "Размер загруженного файла ({actual_size} байт) не совпал с метаданными релиза ({expected_size} байт) — обновление отменено"
+        ));
+    }
+
+    validate_pe_file(path)?;
+
+    let expected_hex = expected_sha256
+        .map(str::trim)
+        .filter(|h| is_valid_sha256_hex(h))
+        .ok_or_else(|| {
+            "В метаданных релиза отсутствует контрольная сумма SHA-256 — установка отменена ради безопасности"
+                .to_string()
+        })?;
+
+    let cancel = AtomicBool::new(false);
+    let actual_hex = crate::disk_analyzer::lookup::compute_file_sha256(path, &cancel)?;
+    if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+        return Err(format!(
+            "Контрольная сумма SHA-256 не совпала (ожидалась {expected_hex}, получена {actual_hex}) — обновление отменено"
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use crate::disk_analyzer::lookup::{verify_authenticode_signature, SignatureStatus};
+        if let SignatureStatus::InvalidOrUntrusted { code, .. } =
+            verify_authenticode_signature(path)
+        {
+            return Err(format!(
+                "Цифровая подпись обновления повреждена или недоверена ({code}) — установка отменена"
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -402,6 +733,121 @@ mod winhttp {
         Ok((conn_h, req_h, status))
     }
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+        fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn OpenEventW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> *mut c_void;
+        fn SetEvent(h_event: *mut c_void) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub struct KernelEvent(*mut c_void);
+    impl Drop for KernelEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn create_ready_event(name: &str) -> Result<KernelEvent, String> {
+        let w = wide_nul(name);
+        let h = unsafe { CreateEventW(core::ptr::null_mut(), 1, 0, w.as_ptr()) };
+        if h.is_null() {
+            let code = unsafe { GetLastError() };
+            return Err(format!("Не удалось создать событие подтверждения обновления (код {code})"));
+        }
+        Ok(KernelEvent(h))
+    }
+
+    pub fn wait_event_ms(ev: &KernelEvent, ms: u32) -> bool {
+        const WAIT_OBJECT_0: u32 = 0;
+        unsafe { WaitForSingleObject(ev.0, ms) == WAIT_OBJECT_0 }
+    }
+
+    pub fn signal_ready_event(name: &str) {
+        const EVENT_MODIFY_STATE: u32 = 0x0002;
+        let w = wide_nul(name);
+        let h = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, w.as_ptr()) };
+        if !h.is_null() {
+            unsafe {
+                let _ = SetEvent(h);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+
+    fn query_content_length_u64(req: *mut c_void) -> Option<u64> {
+        let mut buf = [0u16; 64];
+        let mut byte_len = (buf.len() * core::mem::size_of::<u16>()) as u32;
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_CONTENT_LENGTH,
+                core::ptr::null(),
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut byte_len,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || byte_len == 0 {
+            return None;
+        }
+        let u16_count = (byte_len as usize / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..u16_count]);
+        s.trim().trim_end_matches('\0').parse::<u64>().ok()
+    }
+
+    pub fn get_bytes(url: &str, headers: &str, max_bytes: usize) -> Result<(u32, Vec<u8>), String> {
+        let sess = open_session(25_000)?;
+        let (_conn, req, status) = send_get(&sess, url, headers)?;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let mut avail: u32 = 0;
+            if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
+                let code = unsafe { GetLastError() };
+                return Err(format!(
+                    "Сбой сети при получении данных от сервера (WinHTTP код {code})"
+                ));
+            }
+            if avail == 0 {
+                break;
+            }
+            let want = (avail as usize).min(buf.len()) as u32;
+            let mut read: u32 = 0;
+            if unsafe { WinHttpReadData(req.0, buf.as_mut_ptr().cast::<c_void>(), want, &mut read) }
+                == 0
+            {
+                let code = unsafe { GetLastError() };
+                return Err(format!(
+                    "Обрыв передачи данных при загрузке (WinHTTP код {code})"
+                ));
+            }
+            if read == 0 {
+                return Err("Соединение оборвалось до окончания ответа сервера".to_string());
+            }
+            let next_len = out.len().saturating_add(read as usize);
+            if next_len > max_bytes {
+                return Err(format!(
+                    "Ответ сервера превышает допустимый лимит ({} МБ)",
+                    max_bytes / (1024 * 1024)
+                ));
+            }
+            out.extend_from_slice(&buf[..read as usize]);
+        }
+        Ok((status, out))
+    }
+
     pub fn get_text(url: &str, headers: &str) -> Result<(u32, String), String> {
         let sess = open_session(12_000)?;
         let (_conn, req, status) = send_get(&sess, url, headers)?;
@@ -410,16 +856,27 @@ mod winhttp {
         let mut buf = [0u8; 8192];
         loop {
             let mut avail: u32 = 0;
-            if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 || avail == 0 {
+            if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
+                let code = unsafe { GetLastError() };
+                return Err(format!(
+                    "Сбой сети при получении ответа от сервера (WinHTTP код {code})"
+                ));
+            }
+            if avail == 0 {
                 break;
             }
             let want = (avail as usize).min(buf.len()) as u32;
             let mut read: u32 = 0;
             if unsafe { WinHttpReadData(req.0, buf.as_mut_ptr().cast::<c_void>(), want, &mut read) }
                 == 0
-                || read == 0
             {
-                break;
+                let code = unsafe { GetLastError() };
+                return Err(format!(
+                    "Обрыв передачи данных при чтении ответа (WinHTTP код {code})"
+                ));
+            }
+            if read == 0 {
+                return Err("Соединение оборвалось до окончания ответа сервера".to_string());
             }
             let take = (read as usize).min(MAX_BODY.saturating_sub(out.len()));
             out.extend_from_slice(&buf[..take]);
@@ -442,52 +899,77 @@ mod winhttp {
             return Err(format!("Сервер вернул HTTP {status} при загрузке обновления"));
         }
 
-        let mut content_len: u32 = 0;
-        let mut cl_size = core::mem::size_of::<u32>() as u32;
-        let ok_cl = unsafe {
-            WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                core::ptr::null(),
-                (&mut content_len as *mut u32).cast::<c_void>(),
-                &mut cl_size,
-                core::ptr::null_mut(),
-            )
-        };
-        let total = if ok_cl != 0 && content_len > 0 {
-            content_len as u64
-        } else {
-            expected_total
-        };
+        let http_content_len = query_content_length_u64(req.0);
+        let total = http_content_len
+            .filter(|&n| n > 0)
+            .unwrap_or(expected_total);
 
         let mut file = File::create(dest)
             .map_err(|e| format!("Не удалось создать временный файл обновления: {e}"))?;
         let mut downloaded = 0u64;
         let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let mut avail: u32 = 0;
-            if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
-                break;
+        let transfer_res: Result<(), String> = (|| {
+            loop {
+                let mut avail: u32 = 0;
+                if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
+                    let code = unsafe { GetLastError() };
+                    return Err(format!(
+                        "Сбой сети во время загрузки обновления (WinHTTP код {code})"
+                    ));
+                }
+                if avail == 0 {
+                    break;
+                }
+                let want = (avail as usize).min(buf.len()) as u32;
+                let mut read: u32 = 0;
+                if unsafe {
+                    WinHttpReadData(req.0, buf.as_mut_ptr().cast::<c_void>(), want, &mut read)
+                } == 0
+                {
+                    let code = unsafe { GetLastError() };
+                    return Err(format!(
+                        "Обрыв загрузки обновления (WinHTTP код {code})"
+                    ));
+                }
+                if read == 0 {
+                    return Err(
+                        "Неожиданный обрыв соединения до завершения загрузки обновления"
+                            .to_string(),
+                    );
+                }
+                file.write_all(&buf[..read as usize])
+                    .map_err(|e| format!("Ошибка записи обновления: {e}"))?;
+                downloaded = downloaded.saturating_add(read as u64);
+                on_progress(UpdateDownloadProgress { downloaded, total });
             }
-            if avail == 0 {
-                break;
-            }
-            let want = (avail as usize).min(buf.len()) as u32;
-            let mut read: u32 = 0;
-            if unsafe { WinHttpReadData(req.0, buf.as_mut_ptr().cast::<c_void>(), want, &mut read) }
-                == 0
-                || read == 0
-            {
-                break;
-            }
-            file.write_all(&buf[..read as usize])
-                .map_err(|e| format!("Ошибка записи обновления: {e}"))?;
-            downloaded = downloaded.saturating_add(read as u64);
-            on_progress(UpdateDownloadProgress { downloaded, total });
+            file.flush()
+                .map_err(|e| format!("Ошибка сброса буфера обновления (flush): {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("Ошибка синхронизации обновления на диск (sync_all): {e}"))?;
+            Ok(())
+        })();
+        drop(file);
+
+        if let Err(err) = transfer_res {
+            let _ = std::fs::remove_file(dest);
+            return Err(err);
         }
-        file.flush()
-            .map_err(|e| format!("Ошибка сохранения обновления: {e}"))?;
-        let _ = file.sync_all();
+
+        if let Some(cl) = http_content_len.filter(|&n| n > 0) {
+            if downloaded != cl {
+                let _ = std::fs::remove_file(dest);
+                return Err(format!(
+                    "Загрузка прервалась: получено {downloaded} из {cl} байт (Content-Length)"
+                ));
+            }
+        }
+        if expected_total > 0 && downloaded != expected_total {
+            let _ = std::fs::remove_file(dest);
+            return Err(format!(
+                "Получено {downloaded} байт, но в метаданных релиза указано {expected_total} байт"
+            ));
+        }
+
         Ok(downloaded)
     }
 
@@ -505,6 +987,27 @@ mod winhttp {
         unsafe {
             let _ = MoveFileExW(wide.as_ptr(), core::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
         }
+    }
+}
+
+/// Downloads a small/medium HTTPS resource (e.g. Winapp2.ini / Winsys2.ini) into memory
+/// via native Windows WinHTTP (TLS 1.2/1.3, automatic proxy, strict HTTP 200 check).
+pub fn https_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let (status, bytes) = winhttp::get_bytes(url, "", max_bytes)?;
+        if status != 200 {
+            return Err(format!("Сервер вернул HTTP {status}"));
+        }
+        if bytes.is_empty() {
+            return Err("Сервер вернул пустой ответ".to_string());
+        }
+        Ok(bytes)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (url, max_bytes);
+        Err("HTTPS-загрузка поддерживается только в Windows".to_string())
     }
 }
 
@@ -537,21 +1040,88 @@ fn sibling_exe_path(suffix: &str) -> Result<(PathBuf, PathBuf), String> {
     Ok((current, sibling))
 }
 
-pub fn cleanup_old_exe_after_update() {
-    for suffix in [".old", ".new"] {
+/// Records `--post-update-verify=<parent_pid>` at process start without deleting `.old` prematurely.
+/// Cleanup happens ONLY after `confirm_update_healthy()` runs once the GUI is fully initialized.
+pub fn init_post_update_hook() {
+    let _ = POST_UPDATE_EVENT_NAME.get_or_init(|| {
+        for arg in std::env::args().skip(1) {
+            if let Some(pid) = arg.strip_prefix(POST_UPDATE_VERIFY_PREFIX) {
+                if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some(format!("Local\\TrixWinTweaker_UpdateReady_{pid}"));
+                }
+            }
+        }
+        None
+    });
+}
+
+/// Called once after `TrixApp` completes full initialization and renders its first healthy frame.
+/// Signals the previous process (if launched by self-update) and only then cleans up `.old` / temp files.
+pub fn confirm_update_healthy() {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(Some(event_name)) = POST_UPDATE_EVENT_NAME.get() {
+            winhttp::signal_ready_event(event_name);
+        }
+        thread::spawn(|| {
+            cleanup_old_exe_after_update_confirmed();
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn cleanup_old_exe_after_update_confirmed() {
+    for suffix in [".old", ".new", ".failed"] {
         let Ok((_, target)) = sibling_exe_path(suffix) else {
             continue;
         };
         if !target.exists() {
             continue;
         }
-        for _ in 0..5 {
+        let mut removed = false;
+        for _ in 0..35 {
             if fs::remove_file(&target).is_ok() {
+                removed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+        if !removed && target.exists() {
+            winhttp::schedule_delete_on_reboot(&target);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn rollback_exe_swap(current_exe: &Path, old_exe: &Path) -> Result<(), String> {
+    if !old_exe.exists() {
+        return Err("Файл предыдущей версии .old отсутствует для отката".to_string());
+    }
+    let (_, failed_exe) = sibling_exe_path(".failed")?;
+    let _ = fs::remove_file(&failed_exe);
+
+    if current_exe.exists() {
+        let mut moved_broken = false;
+        for _ in 0..20 {
+            if fs::rename(current_exe, &failed_exe).is_ok() {
+                moved_broken = true;
                 break;
             }
             thread::sleep(Duration::from_millis(100));
         }
+        if !moved_broken {
+            return Err("Не удалось освободить путь нового .exe при откате".to_string());
+        }
     }
+
+    if let Err(e) = fs::rename(old_exe, current_exe) {
+        return Err(format!("Не удалось вернуть предыдущую версию .exe: {e}"));
+    }
+
+    if failed_exe.exists() && fs::remove_file(&failed_exe).is_err() {
+        winhttp::schedule_delete_on_reboot(&failed_exe);
+    }
+    Ok(())
 }
 
 pub fn download_and_install_update(
@@ -566,41 +1136,77 @@ pub fn download_and_install_update(
         let (current_exe, new_exe) = sibling_exe_path(".new")?;
         let (_, old_exe) = sibling_exe_path(".old")?;
 
+        // Resolve mandatory SHA-256 digest (prefer GitHub asset digest; fallback to SHA256SUMS asset)
+        let mut expected_sha256 = release.sha256_digest.clone();
+        if expected_sha256.is_none() {
+            if let Some(ref sum_url) = release.sha256_asset_url {
+                if let Ok((200, body)) = winhttp::get_text(sum_url, "Accept: text/plain\r\n") {
+                    expected_sha256 =
+                        parse_sha256_from_checksum_text(&body, "TrixWinTweaker.exe");
+                }
+            }
+        }
+        if expected_sha256
+            .as_deref()
+            .filter(|h| is_valid_sha256_hex(h))
+            .is_none()
+        {
+            return Err(
+                "В релизе отсутствует контрольная сумма SHA-256 — обновление отменено ради безопасности"
+                    .to_string(),
+            );
+        }
+
         let _ = fs::remove_file(&new_exe);
         let downloaded = winhttp::download_to_file(url, &new_exe, release.asset_size, on_progress)?;
 
-        // Basic PE sanity check: >= 1 MiB and starts with MZ signature
-        if downloaded < 1024 * 1024 {
+        // Verify exact size, PE headers (streaming), mandatory SHA-256, and Authenticode integrity
+        if let Err(err) = verify_downloaded_artifact(
+            &new_exe,
+            if release.asset_size > 0 {
+                release.asset_size
+            } else {
+                downloaded
+            },
+            expected_sha256.as_deref(),
+            MIN_RELEASE_EXE_BYTES,
+        ) {
             let _ = fs::remove_file(&new_exe);
-            return Err(format!(
-                "Загруженный файл слишком мал ({downloaded} байт) — обновление отменено"
-            ));
+            return Err(err);
         }
-        let header = fs::read(&new_exe)
-            .map_err(|e| format!("Не удалось проверить скачанный файл: {e}"))?;
-        if header.len() < 2 || &header[..2] != b"MZ" {
-            let _ = fs::remove_file(&new_exe);
-            return Err("Загруженный файл не является корректным .exe — обновление отменено".to_string());
-        }
-        drop(header);
 
-        // Optional SHA-256 verification if GitHub API provided asset digest
-        if let Some(ref expected_hex) = release.sha256_digest {
-            let cancel = AtomicBool::new(false);
-            let actual_hex = crate::disk_analyzer::lookup::compute_file_sha256(&new_exe, &cancel)?;
-            if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+        // Migrate embedded NTFS ADS state into the new executable; abort update if migration fails!
+        if crate::storage::storage_backend() == crate::storage::StorageBackend::EmbeddedExeStream
+            || crate::storage::current_exe_supports_ntfs_streams()
+        {
+            if let Err(e) = crate::storage::copy_embedded_state_to_exe(&new_exe) {
                 let _ = fs::remove_file(&new_exe);
-                return Err(
-                    "Контрольная сумма SHA-256 не совпала — обновление отменено".to_string(),
-                );
+                return Err(format!(
+                    "Не удалось перенести настройки и резервные копии в новую версию — обновление отменено: {e}"
+                ));
             }
         }
 
-        // Migrate embedded NTFS ADS state into the new executable so all settings survive!
-        let _ = crate::storage::copy_embedded_state_to_exe(&new_exe);
+        // Prepare kernel handshake event BEFORE swapping so the new process can confirm healthy startup
+        let parent_pid = std::process::id();
+        let event_name = format!("Local\\TrixWinTweaker_UpdateReady_{parent_pid}");
+        let ready_event = match winhttp::create_ready_event(&event_name) {
+            Ok(ev) => ev,
+            Err(e) => {
+                let _ = fs::remove_file(&new_exe);
+                return Err(e);
+            }
+        };
 
-        // Atomic swap: current -> .old, .new -> current (rollback on failure)
-        let _ = fs::remove_file(&old_exe);
+        // Swap: current -> .old, .new -> current (keeping .old intact until new version confirms healthy!)
+        if old_exe.exists() {
+            if let Err(e) = fs::remove_file(&old_exe) {
+                let _ = fs::remove_file(&new_exe);
+                return Err(format!(
+                    "Не удалось удалить устаревший файл .old перед заменой: {e}"
+                ));
+            }
+        }
         if let Err(e) = fs::rename(&current_exe, &old_exe) {
             let _ = fs::remove_file(&new_exe);
             return Err(format!("Не удалось заменить текущий .exe: {e}"));
@@ -611,13 +1217,64 @@ pub fn download_and_install_update(
             return Err(format!("Не удалось активировать новую версию: {e}"));
         }
 
-        winhttp::schedule_delete_on_reboot(&old_exe);
+        // Launch the new version and wait for it to confirm full initialization before exiting
+        let mut child = match Command::new(&current_exe)
+            .arg(format!("{POST_UPDATE_VERIFY_PREFIX}{parent_pid}"))
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let rb = rollback_exe_swap(&current_exe, &old_exe);
+                return Err(match rb {
+                    Ok(()) => format!(
+                        "Не удалось запустить новую версию ({e}) — выполнен автоматический откат на предыдущую версию"
+                    ),
+                    Err(re) => format!(
+                        "Не удалось запустить новую версию ({e}); ошибка отката: {re}"
+                    ),
+                });
+            }
+        };
 
-        // Flush a tiny marker check and relaunch the updated binary
-        let _ = Command::new(&current_exe).spawn().map_err(|e| {
-            format!("Обновление установлено, но не удалось перезапустить программу: {e}")
-        })?;
-        // Best-effort ensure parent buffer flush
+        let mut confirmed = false;
+        let mut early_exit: Option<String> = None;
+        for _ in 0..150 {
+            if winhttp::wait_event_ms(&ready_event, 100) {
+                confirmed = true;
+                break;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    early_exit = Some(format!("{status}"));
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    early_exit = Some(format!("ошибка ожидания: {e}"));
+                    break;
+                }
+            }
+        }
+
+        if !confirmed {
+            if early_exit.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let rb = rollback_exe_swap(&current_exe, &old_exe);
+            let reason = early_exit
+                .map(|s| format!("новая версия завершилась до инициализации ({s})"))
+                .unwrap_or_else(|| {
+                    "новая версия не подтвердила инициализацию за 15 секунд".to_string()
+                });
+            return Err(match rb {
+                Ok(()) => format!(
+                    "Обновление отменено: {reason}. Выполнен автоматический откат на предыдущую версию."
+                ),
+                Err(re) => format!("Сбой запуска новой версии ({reason}); ошибка отката: {re}"),
+            });
+        }
+
         let _ = std::io::stdout().flush();
         Ok(())
     }
@@ -642,16 +1299,102 @@ mod tests {
     use super::*;
 
     #[test]
-    fn semver_parsing_and_comparison() {
+    fn semver_stable_comparisons() {
         assert_eq!(parse_semver("v0.16.0"), Some((0, 16, 0)));
         assert_eq!(parse_semver("0.15.1"), Some((0, 15, 1)));
-        assert_eq!(parse_semver("v1.2.3-beta.1"), Some((1, 2, 3)));
+        assert_eq!(parse_semver("V1.2.3"), Some((1, 2, 3)));
         assert!(is_newer_version("0.15.1", "v0.16.0"));
-        assert!(!is_newer_version("0.16.0", "v0.16.0"));
-        assert!(!is_newer_version("0.16.0", "v0.15.9"));
+        assert!(is_newer_version("0.16.0", "0.16.1"));
         assert!(is_newer_version("0.16.9", "v1.0.0"));
+        assert_eq!(compare_semver("0.15.1", "0.16.0"), Some(Ordering::Less));
+        assert_eq!(compare_semver("1.0.0", "0.16.9"), Some(Ordering::Greater));
+    }
+
+    #[test]
+    fn semver_prerelease_beta_and_rc_ordering() {
+        // SemVer 2.0.0 strict precedence: alpha < beta.1 < beta.2 < beta.10 < rc.1 < rc.2 < stable < next-beta
+        assert_eq!(
+            compare_semver("0.16.0-alpha.1", "0.16.0-beta.1"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_semver("0.16.0-beta.1", "0.16.0-beta.2"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_semver("0.16.0-beta.2", "0.16.0-beta.10"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_semver("0.16.0-beta.10", "0.16.0-rc.1"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_semver("0.16.0-rc.1", "0.16.0-rc.2"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_semver("0.16.0-rc.2", "0.16.0"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_semver("0.16.0", "0.17.0-beta.1"),
+            Some(Ordering::Less)
+        );
+
+        // Pre-release installations DO upgrade to newer beta / rc / stable
+        assert!(is_newer_version("0.16.0-beta.1", "v0.16.0-beta.2"));
+        assert!(is_newer_version("0.16.0-beta.2", "v0.16.0-beta.10"));
+        assert!(is_newer_version("0.16.0-beta.10", "v0.16.0-rc.1"));
         assert!(is_newer_version("0.16.0-rc.1", "v0.16.0"));
-        assert!(!is_newer_version("0.16.0", "v0.17.0-beta.1") || true);
+        assert!(is_newer_version("0.16.0-rc.1", "v0.17.0-beta.1"));
+        assert!(!is_newer_version("0.16.0-rc.1", "v0.16.0-beta.9"));
+    }
+
+    #[test]
+    fn semver_stable_does_not_auto_upgrade_to_prerelease() {
+        assert!(!is_newer_version("0.16.0", "v0.17.0-beta.1"));
+        assert!(!is_newer_version("0.16.0", "v0.17.0-rc.1"));
+        assert!(!is_newer_version("0.16.0", "v0.16.1-alpha.1"));
+    }
+
+    #[test]
+    fn semver_equal_and_older_versions() {
+        assert!(!is_newer_version("0.16.0", "v0.16.0"));
+        assert!(!is_newer_version("0.16.0-rc.1", "v0.16.0-rc.1"));
+        assert_eq!(
+            compare_semver("0.16.0+build.1", "v0.16.0+build.2"),
+            Some(Ordering::Equal)
+        );
+        assert!(!is_newer_version("0.16.0+build.1", "0.16.0+build.2"));
+
+        assert!(!is_newer_version("0.16.0", "v0.15.9"));
+        assert!(!is_newer_version("1.0.0", "0.99.99"));
+        assert!(!is_newer_version("0.16.0", "0.16.0-rc.1"));
+        assert!(!is_newer_version("0.16.0-beta.10", "0.16.0-beta.2"));
+    }
+
+    #[test]
+    fn semver_invalid_formats_rejected() {
+        for bad in [
+            "",
+            "v",
+            "abc",
+            "1",
+            "1.2",
+            "1.2.3.4",
+            "1..2",
+            "0.16.0-",
+            "0.16.0-beta..1",
+            "0.16.0+",
+            "-1.0.0",
+            "1.2.x",
+            "vv0.16.0",
+        ] {
+            assert_eq!(parse_semver_full(bad), None, "expected None for {bad:?}");
+            assert!(!is_newer_version("0.16.0", bad));
+            assert!(!is_newer_version(bad, "0.17.0"));
+        }
     }
 
     #[test]
@@ -667,6 +1410,11 @@ mod tests {
                     "size": 9500000,
                     "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                     "browser_download_url": "https://github.com/trx7111/TrixWinTweaker/releases/download/v0.16.0/TrixWinTweaker.exe"
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "size": 100,
+                    "browser_download_url": "https://github.com/trx7111/TrixWinTweaker/releases/download/v0.16.0/SHA256SUMS.txt"
                 }
             ]
         }"#;
@@ -681,12 +1429,100 @@ mod tests {
                     info.sha256_digest.as_deref(),
                     Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
                 );
+                assert!(info.sha256_asset_url.is_some());
             }
             other => panic!("expected UpdateAvailable, got {other:?}"),
         }
 
         let same = parse_github_release_json("0.16.0", json).expect("parse same");
         assert!(matches!(same, UpdateCheckResult::UpToDate { .. }));
+    }
+
+    #[test]
+    fn parses_checksum_file_lines() {
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let multi = format!(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  other.bin\n\
+             {hash}  TrixWinTweaker.exe\n"
+        );
+        assert_eq!(
+            parse_sha256_from_checksum_text(&multi, "TrixWinTweaker.exe").as_deref(),
+            Some(hash)
+        );
+        assert_eq!(
+            parse_sha256_from_checksum_text(hash, "TrixWinTweaker.exe").as_deref(),
+            Some(hash)
+        );
+        assert_eq!(parse_sha256_from_checksum_text("not-a-hash", "TrixWinTweaker.exe"), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn validates_pe_headers_and_artifact_integrity() {
+        // 1. Current running test binary is a valid PE executable
+        let cur = std::env::current_exe().expect("current_exe");
+        validate_pe_file(&cur).expect("current test exe must pass PE validation");
+
+        let cur_len = fs::metadata(&cur).expect("meta").len();
+        let cancel = AtomicBool::new(false);
+        let cur_sha = crate::disk_analyzer::lookup::compute_file_sha256(&cur, &cancel).expect("sha256");
+
+        // Mandatory SHA-256: None must be rejected
+        assert!(verify_downloaded_artifact(&cur, cur_len, None, 128).is_err());
+        // Mismatched SHA-256 must be rejected
+        let wrong_sha = "0".repeat(64);
+        assert!(verify_downloaded_artifact(&cur, cur_len, Some(&wrong_sha), 128).is_err());
+        // Mismatched expected size must be rejected
+        assert!(verify_downloaded_artifact(&cur, cur_len + 1, Some(&cur_sha), 128).is_err());
+        // Exact size + valid PE + matching SHA-256 passes
+        verify_downloaded_artifact(&cur, cur_len, Some(&cur_sha), 128).expect("valid artifact");
+
+        // 2. Corrupt synthetic files must fail PE validation
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let base = std::env::temp_dir().join(format!("trix_pe_test_{}", std::process::id()));
+
+        // Too small
+        let p_small = base.with_extension("small");
+        fs::write(&p_small, b"MZshort").unwrap();
+        let _g1 = TempFileGuard(p_small.clone());
+        assert!(validate_pe_file(&p_small).is_err());
+
+        // MZ header with garbage PE signature
+        let p_bad_sig = base.with_extension("badsig");
+        let mut buf = vec![0u8; 512];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&128u32.to_le_bytes());
+        buf[128..132].copy_from_slice(b"NOPE");
+        fs::write(&p_bad_sig, &buf).unwrap();
+        let _g2 = TempFileGuard(p_bad_sig.clone());
+        assert!(validate_pe_file(&p_bad_sig).is_err());
+
+        // MZ header with out-of-bounds e_lfanew
+        let p_oob = base.with_extension("oob");
+        buf[60..64].copy_from_slice(&99999u32.to_le_bytes());
+        fs::write(&p_oob, &buf).unwrap();
+        let _g3 = TempFileGuard(p_oob.clone());
+        assert!(validate_pe_file(&p_oob).is_err());
+
+        // Valid PE signature marked as DLL must be rejected
+        let p_dll = base.with_extension("dll");
+        let mut dll_buf = vec![0u8; 512];
+        dll_buf[0..2].copy_from_slice(b"MZ");
+        dll_buf[60..64].copy_from_slice(&128u32.to_le_bytes());
+        dll_buf[128..132].copy_from_slice(b"PE\0\0");
+        dll_buf[132..134].copy_from_slice(&0x8664u16.to_le_bytes());
+        dll_buf[134..136].copy_from_slice(&1u16.to_le_bytes());
+        dll_buf[148..150].copy_from_slice(&240u16.to_le_bytes());
+        dll_buf[150..152].copy_from_slice(&(0x0002u16 | 0x2000u16).to_le_bytes()); // DLL flag
+        dll_buf[152..154].copy_from_slice(&0x020Bu16.to_le_bytes());
+        fs::write(&p_dll, &dll_buf).unwrap();
+        let _g4 = TempFileGuard(p_dll.clone());
+        assert!(validate_pe_file(&p_dll).is_err());
     }
 
     #[test]

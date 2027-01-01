@@ -53,6 +53,10 @@ pub enum BackupEntry {
 pub struct RegistryBackup {
     pub timestamp: String,
     pub entry_count: usize,
+    #[serde(default)]
+    pub operation_id: String,
+    #[serde(default)]
+    pub operation_label: String,
     pub entries: Vec<BackupEntry>,
 }
 
@@ -60,6 +64,88 @@ pub struct RegistryBackup {
 pub struct BackupSummary {
     pub timestamp: String,
     pub entry_count: usize,
+    pub operation_label: Option<String>,
+    pub memory_only: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RestoreReport {
+    pub total_entries: usize,
+    pub restored_entries: usize,
+    pub restored_values: usize,
+    pub restored_keys: usize,
+    pub failed_items: Vec<String>,
+    pub backup_retained: bool,
+    pub operation_label: Option<String>,
+    pub backup_timestamp: String,
+}
+
+impl RestoreReport {
+    pub fn is_complete_success(&self) -> bool {
+        self.total_entries > 0
+            && self.restored_entries == self.total_entries
+            && self.failed_items.is_empty()
+    }
+
+    pub fn format_summary(&self, lang: Language) -> String {
+        let op_suffix = match &self.operation_label {
+            Some(lbl) if !lbl.trim().is_empty() => format!(" [{lbl} · {}]", self.backup_timestamp),
+            _ if !self.backup_timestamp.trim().is_empty() => format!(" [{}]", self.backup_timestamp),
+            _ => String::new(),
+        };
+        if self.is_complete_success() {
+            match lang {
+                Language::Ru => format!(
+                    "Успешно восстановлено{op_suffix}: записей {} из {} (ключей: {}, значений: {}). Резервная копия очищена.",
+                    self.restored_entries,
+                    self.total_entries,
+                    self.restored_keys,
+                    self.restored_values
+                ),
+                Language::En => format!(
+                    "Successfully restored{op_suffix}: {} of {} entries (keys: {}, values: {}). Backup cleared.",
+                    self.restored_entries,
+                    self.total_entries,
+                    self.restored_keys,
+                    self.restored_values
+                ),
+            }
+        } else {
+            let preview: Vec<&str> = self
+                .failed_items
+                .iter()
+                .take(2)
+                .map(String::as_str)
+                .collect();
+            let detail = if preview.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", preview.join("; "))
+            };
+            let retained_note = if self.backup_retained {
+                match lang {
+                    Language::Ru => " Резервная копия сохранена.",
+                    Language::En => " Backup has been retained.",
+                }
+            } else {
+                ""
+            };
+            match lang {
+                Language::Ru => format!(
+                    "Восстановление выполнено частично/с ошибками{op_suffix}: {} из {} (ошибок: {}){detail}.{retained_note}",
+                    self.restored_entries,
+                    self.total_entries,
+                    self.failed_items.len()
+                ),
+                Language::En => format!(
+                    "Restore incomplete/failed{op_suffix}: {} of {} (errors: {}){detail}.{retained_note}",
+                    self.restored_entries,
+                    self.total_entries,
+                    self.failed_items.len()
+                ),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -889,94 +975,234 @@ fn current_timestamp_label() -> String {
 
 /// Saves the single latest registry backup directly inside the portable `.exe`
 /// (NTFS Alternate Data Stream, or RAM fallback on non-NTFS drives) — zero registry keys or extra files.
-pub fn save_last_backup(entries: Vec<BackupEntry>) -> Result<BackupSummary, String> {
+pub fn save_last_backup_for_operation(
+    entries: Vec<BackupEntry>,
+    operation_id: impl Into<String>,
+    operation_label: impl Into<String>,
+) -> Result<BackupSummary, String> {
     if entries.is_empty() {
-        return Err("Нет записей для сохранения в бэкап".to_string());
+        return Err("Нет записей для сохранения в резервную копию реестра".to_string());
     }
-    let summary = BackupSummary {
-        timestamp: current_timestamp_label(),
-        entry_count: entries.len(),
-    };
+    let op_id = operation_id.into();
+    let op_label = operation_label.into();
+    let timestamp = current_timestamp_label();
+    let entry_count = entries.len();
     let backup = RegistryBackup {
-        timestamp: summary.timestamp.clone(),
-        entry_count: summary.entry_count,
+        timestamp: timestamp.clone(),
+        entry_count,
+        operation_id: op_id,
+        operation_label: op_label.clone(),
         entries,
     };
-    crate::storage::save_registry_backup(Some(backup))?;
-    Ok(summary)
+    let status = crate::storage::save_registry_backup(Some(backup))?;
+    Ok(BackupSummary {
+        timestamp,
+        entry_count,
+        operation_label: if op_label.trim().is_empty() {
+            None
+        } else {
+            Some(op_label)
+        },
+        memory_only: status == crate::storage::PersistStatus::MemoryOnlyNonNtfs,
+    })
+}
+
+#[allow(dead_code)]
+pub fn save_last_backup(entries: Vec<BackupEntry>) -> Result<BackupSummary, String> {
+    save_last_backup_for_operation(entries, "registry_cleanup", "Очистка реестра")
 }
 
 pub fn load_backup_summary() -> Option<BackupSummary> {
     let backup = crate::storage::load_registry_backup()?;
-    if backup.entry_count == 0 {
+    if backup.entry_count == 0 || backup.entries.is_empty() {
         return None;
     }
     Some(BackupSummary {
         timestamp: backup.timestamp,
-        entry_count: backup.entry_count,
+        entry_count: backup.entries.len(),
+        operation_label: if backup.operation_label.trim().is_empty() {
+            None
+        } else {
+            Some(backup.operation_label)
+        },
+        memory_only: crate::storage::storage_backend() == crate::storage::StorageBackend::MemoryOnly,
     })
 }
 
 #[cfg(target_os = "windows")]
-fn restore_key_tree(tree: &SavedRegKey) -> Result<(), String> {
-    let h = hive_from_name(&tree.hive).ok_or_else(|| format!("Unknown hive {}", tree.hive))?;
-    let (key, _) = RegKey::predef(h)
+fn restore_key_tree(
+    tree: &SavedRegKey,
+    restored_keys: &mut usize,
+    restored_values: &mut usize,
+    failed: &mut Vec<String>,
+) -> bool {
+    let view = if tree.wow32 { "WOW32" } else { "64" };
+    let Some(h) = hive_from_name(&tree.hive) else {
+        failed.push(format!(
+            "Неизвестный раздел {}\\{} ({view})",
+            tree.hive, tree.path
+        ));
+        return false;
+    };
+    let key = match RegKey::predef(h)
         .create_subkey_with_flags(&tree.path, access_flags(KEY_READ | KEY_WRITE, tree.wow32))
-        .map_err(|e| format!("Не удалось восстановить {}\\{}: {e}", tree.hive, tree.path))?;
+    {
+        Ok((k, _)) => {
+            *restored_keys += 1;
+            k
+        }
+        Err(e) => {
+            failed.push(format!(
+                "Не удалось создать ключ {}\\{} ({view}): {e}",
+                tree.hive, tree.path
+            ));
+            return false;
+        }
+    };
+
+    let mut all_ok = true;
     for v in &tree.values {
         let raw = RegValue {
             bytes: v.bytes.clone().into(),
             vtype: u32_to_reg_type(v.vtype),
         };
-        let _ = key.set_raw_value(&v.name, &raw);
+        match key.set_raw_value(&v.name, &raw) {
+            Ok(()) => *restored_values += 1,
+            Err(e) => {
+                all_ok = false;
+                let vlabel = if v.name.is_empty() {
+                    "(Default)"
+                } else {
+                    v.name.as_str()
+                };
+                failed.push(format!(
+                    "Не удалось записать {}\\{} → {vlabel} ({view}): {e}",
+                    tree.hive, tree.path
+                ));
+            }
+        }
     }
     for sub in &tree.subkeys {
-        restore_key_tree(sub)?;
+        if !restore_key_tree(sub, restored_keys, restored_values, failed) {
+            all_ok = false;
+        }
     }
-    Ok(())
+    all_ok
 }
 
-pub fn restore_last_backup() -> Result<usize, String> {
+#[cfg(target_os = "windows")]
+pub(crate) fn restore_backup_data(backup: &RegistryBackup) -> Result<RestoreReport, String> {
+    if backup.entries.is_empty() {
+        return Err("Резервная копия реестра пуста — восстановление невозможно.".to_string());
+    }
+
+    let mut restored_entries = 0usize;
+    let mut restored_values = 0usize;
+    let mut restored_keys = 0usize;
+    let mut failed_items = Vec::new();
+
+    for entry in &backup.entries {
+        match entry {
+            BackupEntry::Value {
+                hive,
+                key_path,
+                wow32,
+                value,
+            } => {
+                let view = if *wow32 { "WOW32" } else { "64" };
+                let Some(h) = hive_from_name(hive) else {
+                    failed_items.push(format!("Неизвестный раздел {hive}\\{key_path} ({view})"));
+                    continue;
+                };
+                let key = match RegKey::predef(h)
+                    .create_subkey_with_flags(key_path, access_flags(KEY_READ | KEY_WRITE, *wow32))
+                {
+                    Ok((k, _)) => k,
+                    Err(e) => {
+                        failed_items.push(format!(
+                            "Не удалось открыть/создать {hive}\\{key_path} ({view}): {e}"
+                        ));
+                        continue;
+                    }
+                };
+                let raw = RegValue {
+                    bytes: value.bytes.clone().into(),
+                    vtype: u32_to_reg_type(value.vtype),
+                };
+                match key.set_raw_value(&value.name, &raw) {
+                    Ok(()) => {
+                        restored_entries += 1;
+                        restored_values += 1;
+                    }
+                    Err(e) => {
+                        let vlabel = if value.name.is_empty() {
+                            "(Default)"
+                        } else {
+                            value.name.as_str()
+                        };
+                        failed_items.push(format!(
+                            "Не удалось записать {hive}\\{key_path} → {vlabel} ({view}): {e}"
+                        ));
+                    }
+                }
+            }
+            BackupEntry::KeyTree(tree) => {
+                if restore_key_tree(tree, &mut restored_keys, &mut restored_values, &mut failed_items)
+                {
+                    restored_entries += 1;
+                }
+            }
+        }
+    }
+
+    let total_entries = backup.entries.len();
+    let complete = restored_entries == total_entries && failed_items.is_empty() && total_entries > 0;
+    Ok(RestoreReport {
+        total_entries,
+        restored_entries,
+        restored_values,
+        restored_keys,
+        failed_items,
+        backup_retained: !complete,
+        operation_label: if backup.operation_label.trim().is_empty() {
+            None
+        } else {
+            Some(backup.operation_label.clone())
+        },
+        backup_timestamp: backup.timestamp.clone(),
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn restore_backup_with_clear<F>(backup: &RegistryBackup, clear_fn: F) -> Result<RestoreReport, String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    let mut report = restore_backup_data(backup)?;
+    if report.is_complete_success() {
+        if let Err(err) = clear_fn() {
+            report.backup_retained = true;
+            report
+                .failed_items
+                .push(format!("Не удалось очистить слот бэкапа: {err}"));
+        } else {
+            report.backup_retained = false;
+        }
+    } else {
+        // Strictly retain the backup when restoration is partial or completely failed.
+        report.backup_retained = true;
+    }
+    Ok(report)
+}
+
+pub fn restore_last_backup() -> Result<RestoreReport, String> {
     #[cfg(target_os = "windows")]
     {
         let backup = crate::storage::load_registry_backup()
             .ok_or_else(|| "Сохранённый бэкап реестра не найден.".to_string())?;
-
-        let mut restored = 0usize;
-        for entry in &backup.entries {
-            match entry {
-                BackupEntry::Value {
-                    hive,
-                    key_path,
-                    wow32,
-                    value,
-                } => {
-                    if let Some(h) = hive_from_name(hive) {
-                        if let Ok((k, _)) = RegKey::predef(h).create_subkey_with_flags(
-                            key_path,
-                            access_flags(KEY_READ | KEY_WRITE, *wow32),
-                        ) {
-                            let raw = RegValue {
-                                bytes: value.bytes.clone().into(),
-                                vtype: u32_to_reg_type(value.vtype),
-                            };
-                            if k.set_raw_value(&value.name, &raw).is_ok() {
-                                restored += 1;
-                            }
-                        }
-                    }
-                }
-                BackupEntry::KeyTree(tree) => {
-                    if restore_key_tree(tree).is_ok() {
-                        restored += 1;
-                    }
-                }
-            }
-        }
-
-        // Clear the single backup slot once successfully restored
-        let _ = crate::storage::save_registry_backup(None);
-        Ok(restored)
+        restore_backup_with_clear(&backup, || {
+            crate::storage::save_registry_backup(None).map(|_| ())
+        })
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -2032,9 +2258,18 @@ pub fn backup_registry_batch_filtered(
     }
     let entries = capture_backup_entries(&all_targets);
     if entries.is_empty() {
-        return Ok(None);
+        return Err(
+            "Не удалось прочитать выбранные записи для резервной копии — удаление отменено."
+                .to_string(),
+        );
     }
-    save_last_backup(entries).map(Some)
+    let op_id = ids.join(",");
+    let op_label = if ids.len() == 1 {
+        format!("Очистка реестра ({})", ids[0])
+    } else {
+        format!("Очистка реестра ({} разд.)", ids.len())
+    };
+    save_last_backup_for_operation(entries, op_id, op_label).map(Some)
 }
 
 pub fn apply_registry_tweak_filtered(
@@ -2079,6 +2314,7 @@ struct RegistryCleanupTweak {
     name: &'static str,
     name_en: &'static str,
     risk: RiskLevel,
+    recommended_preset: CleanupPreset,
     description: &'static str,
     description_en: &'static str,
     warning: &'static str,
@@ -2103,11 +2339,7 @@ impl Tweak for RegistryCleanupTweak {
             conflicts_with: &[],
             folder_path: None,
             safe_for_select_all: false,
-            min_preset: if self.risk == RiskLevel::Safe {
-                CleanupPreset::Safe
-            } else {
-                CleanupPreset::Aggressive
-            },
+            recommended_preset: self.recommended_preset,
             hide_when_unavailable: false,
             reversible: true,
         }
@@ -2130,15 +2362,21 @@ impl Tweak for RegistryCleanupTweak {
     }
 
     fn apply(&self) -> Result<ApplyReport, String> {
+        // Direct apply path must also persist a backup BEFORE deleting any registry entries.
+        let _ = backup_registry_batch_filtered(&[self.id], &HashSet::new())?;
         apply_registry_tweak_filtered(self.id, self.name, &HashSet::new())
     }
 
     fn revert(&self) -> Result<ApplyReport, String> {
-        let restored = restore_last_backup()?;
+        let report = restore_last_backup()?;
+        let msg = report.format_summary(Language::Ru);
+        if !report.is_complete_success() {
+            return Err(msg);
+        }
         Ok(ApplyReport {
             tweak_id: self.id,
             tweak_name: self.name,
-            message: format!("восстановлено записей реестра: {restored}"),
+            message: msg,
             freed_bytes: 0,
             skipped_files: 0,
             success: true,
@@ -2153,10 +2391,11 @@ pub fn registry_cleanup_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Неверные пути в реестре",
             name_en: "Invalid Registry Paths (User)",
             risk: RiskLevel::Caution,
+            recommended_preset: CleanupPreset::Standard,
             description: "Ищет в профиле пользователя (HKCU) устаревшие пути App Paths, битые записи автозапуска (Run/RunOnce) и хвосты удалённых программ (Uninstall), указывающие на несуществующие .exe на локальных дисках.",
             description_en: "Scans HKCU App Paths, broken Run/RunOnce startup items, and orphaned Uninstall entries pointing to missing local executables.",
-            warning: "Перед удалением автоматически сохраняется встроенный бэкап — его можно вернуть одной кнопкой в заголовке карточки.",
-            warning_en: "A built-in snapshot is automatically saved before deletion and can be restored with one click.",
+            warning: "Удаляет только устаревшие ссылки (работу Windows не ускоряет). Перед удалением автоматически сохраняется встроенный бэкап с откатом в один клик.",
+            warning_en: "Removes outdated references only (does not speed up Windows). Automatically backed up beforehand for one-click rollback.",
             kind: RegistryScanKind::InvalidPathsUser,
         }),
         Arc::new(RegistryCleanupTweak {
@@ -2164,10 +2403,11 @@ pub fn registry_cleanup_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Глубокий поиск неверных путей (MUICache / AppCompat)",
             name_en: "Deep Invalid Paths (MUICache / AppCompat)",
             risk: RiskLevel::Caution,
+            recommended_preset: CleanupPreset::Standard,
             description: "Очищает историю ранее запускавшихся и уже удалённых программ в системных ветках MuiCache и AppCompatFlags.",
             description_en: "Removes historical entries of deleted executables from MuiCache and AppCompatFlags.",
-            warning: "Очень безопасный раздел реестра: удаляются только следы уже отсутствующих .exe. Перед очисткой создаётся бэкап.",
-            warning_en: "Very safe registry section: removes only traces of missing executables. Automatically backed up first.",
+            warning: "Удаляются только следы отсутствующих .exe (работу Windows не ускоряет). Перед очисткой создаётся бэкап.",
+            warning_en: "Removes only traces of missing executables (does not speed up Windows). Automatically backed up first.",
             kind: RegistryScanKind::DeepPathsCache,
         }),
         Arc::new(RegistryCleanupTweak {
@@ -2175,6 +2415,7 @@ pub fn registry_cleanup_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Неверные объекты реестра (MRU / OpenWith / Software)",
             name_en: "Invalid Registry Objects (MRU / OpenWith / Software)",
             risk: RiskLevel::Caution,
+            recommended_preset: CleanupPreset::Aggressive,
             description: "Ищет ссылки на удалённые файлы и программы в FeatureUsage, SharedDLLs, истории диалогов OpenSavePidlMRU, пустые ветки OpenWithList и полностью пустые разделы удалённых программ в Software.",
             description_en: "Finds missing references in FeatureUsage, SharedDLLs, OpenSavePidlMRU dialog history, empty OpenWithList keys, and completely empty leftover keys in Software.",
             warning: "Системные пути, драйверы, антивирусы и античиты защищены белым списком; перед очисткой автоматически сохраняется бэкап.",
@@ -2186,6 +2427,7 @@ pub fn registry_cleanup_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Неверные пути в реестре (все пользователи)",
             name_en: "Invalid Registry Paths (All Users)",
             risk: RiskLevel::Caution,
+            recommended_preset: CleanupPreset::Aggressive,
             description: "Проверяет общую ветку HKLM: App Paths, битые записи автозапуска и хвосты удалённых программ (пропуская системные компоненты и MSI-пакеты).",
             description_en: "Scans HKLM App Paths, broken startup entries, and orphaned non-MSI Uninstall keys (skipping Windows system components).",
             warning: "Перед удалением сохраняется встроенный бэкап последнего состояния реестра.",
@@ -2197,10 +2439,11 @@ pub fn registry_cleanup_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Устаревшие правила Брандмауэра Windows",
             name_en: "Orphaned Windows Firewall Rules",
             risk: RiskLevel::Caution,
+            recommended_preset: CleanupPreset::Standard,
             description: "Ищет правила Брандмауэра (FirewallRules) для игр и программ, чьи .exe-файлы уже удалены с локальных дисков. Системные правила и WindowsApps не затрагиваются.",
             description_en: "Finds Windows Firewall rules referencing .exe files that no longer exist on local drives. System rules and WindowsApps are protected.",
-            warning: "Безопасная чистка от хвостов удалённых программ и игр; перед удалением сохраняется встроенный бэкап.",
-            warning_en: "Safe cleanup of leftover rules from uninstalled apps and games; automatically backed up beforehand.",
+            warning: "Убирает хвосты удалённых программ и игр (работу Windows не ускоряет); перед удалением сохраняется встроенный бэкап.",
+            warning_en: "Removes leftover rules from uninstalled apps and games (does not speed up Windows); automatically backed up beforehand.",
             kind: RegistryScanKind::FirewallRules,
         }),
         Arc::new(RegistryCleanupTweak {
@@ -2208,6 +2451,7 @@ pub fn registry_cleanup_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Неверные пути в реестре (COM / ActiveX)",
             name_en: "Invalid Registry Paths (COM / ActiveX)",
             risk: RiskLevel::Danger,
+            recommended_preset: CleanupPreset::Aggressive,
             description: "Ищет в HKCR\\CLSID записи InprocServer32 и LocalServer32 от сторонних программ, чьи .dll/.exe уже удалены с локального диска.",
             description_en: "Scans HKCR\\CLSID InprocServer32 and LocalServer32 entries of third-party apps whose .dll/.exe files no longer exist.",
             warning: "Высокий риск! Несмотря на защиту системных папок Windows и WindowsApps, затрагивает COM-регистрацию. Встроенный бэкап позволяет откатить изменения.",
@@ -2219,6 +2463,7 @@ pub fn registry_cleanup_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Неверные пути в реестре (типы документов)",
             name_en: "Invalid Registry Paths (Document Types)",
             risk: RiskLevel::Danger,
+            recommended_preset: CleanupPreset::Aggressive,
             description: "Ищет битые ассоциации файлов, команды (open/edit/play/print), DefaultIcon, Applications и некорректные записи в HKCR\\Local Settings\\MuiCache (включая \\,@tzres.dll).",
             description_en: "Scans broken file associations, commands (open/edit/play/print), DefaultIcon, Applications, and malformed HKCR\\Local Settings\\MuiCache entries (including \\,@tzres.dll).",
             warning: "Высокий риск! Изменяет ассоциации файлов в HKCU/HKLM\\Classes и записи кэша MuiCache. Удаление из MuiCache безопасно (сам файл tzres.dll не затрагивается), но Windows может заново создать эти записи при открытии «Дата и время». Перед удалением сохраняется встроенный бэкап.",
@@ -2230,6 +2475,7 @@ pub fn registry_cleanup_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "История поиска и MRU (Проводник и приложения)",
             name_en: "Search & App MRU History (Explorer & Apps)",
             risk: RiskLevel::Caution,
+            recommended_preset: CleanupPreset::Aggressive,
             description: "Очищает списки последних путей и истории команд Проводника и популярных утилит: RunMRU, TypedPaths, WordWheelQuery, LastVisitedPidlMRU, Paint/WordPad, WinRAR, Direct3D, RegEdit LastKey и 7-Zip (FolderHistory/CopyHistory без сброса панелей).",
             description_en: "Clears recent paths and command histories from Explorer and common tools: RunMRU, TypedPaths, WordWheelQuery, LastVisitedPidlMRU, Paint/WordPad, WinRAR, Direct3D, RegEdit LastKey, and 7-Zip (FolderHistory/CopyHistory only).",
             warning: "Очистит историю ввода путей и поиска в Проводнике и диалогах. Перед удалением сохраняется встроенный бэкап.",
@@ -2241,6 +2487,7 @@ pub fn registry_cleanup_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Битые шрифты, звуки и контекстное меню (ShellEx)",
             name_en: "Missing Fonts, Sounds & ShellEx Handlers",
             risk: RiskLevel::Caution,
+            recommended_preset: CleanupPreset::Aggressive,
             description: "Ищет в реестре удалённые шрифты (Fonts), отсутствующие звуковые файлы событий (.wav) и сломанные обработчики правого клика Проводника (shellex\\ContextMenuHandlers), ссылающиеся на отсутствующие сторонние DLL.",
             description_en: "Finds missing font entries, missing sound event .wav files, and broken Explorer context menu handlers (shellex\\ContextMenuHandlers) pointing to missing third-party DLLs.",
             warning: "Системные компоненты Windows защищены; проверяются только явные локальные пути. Перед удалением создаётся встроенный бэкап.",
@@ -2323,6 +2570,8 @@ mod tests {
         let backup = RegistryBackup {
             timestamp: "24.12.2026 04:15".to_string(),
             entry_count: 1,
+            operation_id: "reg_test".to_string(),
+            operation_label: "Test".to_string(),
             entries: vec![BackupEntry::Value {
                 hive: "HKCU".to_string(),
                 key_path: r"Software\Test".to_string(),
@@ -2338,7 +2587,15 @@ mod tests {
         let parsed: RegistryBackup = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed.entry_count, 1);
         assert_eq!(parsed.timestamp, "24.12.2026 04:15");
+        assert_eq!(parsed.operation_id, "reg_test");
+        assert_eq!(parsed.operation_label, "Test");
         assert_eq!(parsed.entries.len(), 1);
+
+        // Legacy backups without operation_id/operation_label must still deserialize cleanly
+        let legacy_json = r#"{"timestamp":"24.12.2026 04:15","entry_count":0,"entries":[]}"#;
+        let legacy: RegistryBackup = serde_json::from_str(legacy_json).expect("legacy deser");
+        assert_eq!(legacy.operation_id, "");
+        assert_eq!(legacy.operation_label, "");
     }
 
     #[test]
@@ -2650,5 +2907,160 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn restore_backup_handles_values_subkeys_wow64_and_retains_on_partial_failure() {
+        let root_subkey = format!(
+            r"Software\TrixWinTweaker_UnitTest_{}",
+            std::process::id()
+        );
+        struct RegCleanupGuard {
+            path: String,
+        }
+        impl Drop for RegCleanupGuard {
+            fn drop(&mut self) {
+                let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+                let _ = hkcu.delete_subkey_all(&self.path);
+            }
+        }
+        let _guard = RegCleanupGuard {
+            path: root_subkey.clone(),
+        };
+
+        // Create synthetic nested tree with multiple value types
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (root_k, _) = hkcu
+            .create_subkey_with_flags(&root_subkey, access_flags(KEY_READ | KEY_WRITE, false))
+            .expect("create root");
+        root_k.set_value("StrVal", &"Hello").expect("set sz");
+        root_k.set_value("NumVal", &42u32).expect("set dword");
+        let (child_k, _) = root_k
+            .create_subkey_with_flags("Child", access_flags(KEY_READ | KEY_WRITE, false))
+            .expect("create child");
+        child_k
+            .set_raw_value(
+                "BinVal",
+                &RegValue {
+                    bytes: vec![1, 2, 3, 4].into(),
+                    vtype: RegType::REG_BINARY,
+                },
+            )
+            .expect("set binary");
+
+        let single_val_key = format!(r"{root_subkey}\Single");
+        let (single_k, _) = hkcu
+            .create_subkey_with_flags(&single_val_key, access_flags(KEY_READ | KEY_WRITE, false))
+            .expect("create single");
+        single_k
+            .set_value("Keep", &"Value123")
+            .expect("set single val");
+
+        // Snapshot before deletion
+        let targets = vec![
+            RegTarget::DeleteKey {
+                hive: "HKCU",
+                parent_path: r"Software".to_string(),
+                subkey_name: format!("TrixWinTweaker_UnitTest_{}", std::process::id()),
+                wow32: false,
+                est_bytes: 0,
+                preview: "tree".to_string(),
+            },
+            RegTarget::DeleteValue {
+                hive: "HKCU",
+                key_path: single_val_key.clone(),
+                wow32: false,
+                value_name: "Keep".to_string(),
+                est_bytes: 0,
+                preview: "val".to_string(),
+            },
+        ];
+        let entries = capture_backup_entries(&targets);
+        assert_eq!(entries.len(), 2);
+
+        // Delete the synthetic key tree completely
+        hkcu.delete_subkey_all(&root_subkey).expect("delete tree");
+        assert!(hkcu.open_subkey(&root_subkey).is_err());
+
+        // 1. Empty backup must return Err
+        let empty = RegistryBackup {
+            timestamp: "test".to_string(),
+            entry_count: 0,
+            operation_id: "empty".to_string(),
+            operation_label: "empty".to_string(),
+            entries: Vec::new(),
+        };
+        assert!(restore_backup_data(&empty).is_err());
+
+        // 2. Partial failure must NOT clear the backup!
+        let mut partial_entries = entries.clone();
+        partial_entries.push(BackupEntry::Value {
+            hive: "INVALID_HIVE".to_string(),
+            key_path: r"Software\NoSuch".to_string(),
+            wow32: false,
+            value: SavedRegValue {
+                name: "Bad".to_string(),
+                vtype: 1,
+                bytes: vec![0, 0],
+            },
+        });
+        let partial_backup = RegistryBackup {
+            timestamp: "test".to_string(),
+            entry_count: partial_entries.len(),
+            operation_id: "partial".to_string(),
+            operation_label: "Partial Op".to_string(),
+            entries: partial_entries,
+        };
+        let mut cleared_on_partial = false;
+        let partial_rep = restore_backup_with_clear(&partial_backup, || {
+            cleared_on_partial = true;
+            Ok(())
+        })
+        .expect("partial report returned");
+        assert!(!partial_rep.is_complete_success());
+        assert!(partial_rep.backup_retained);
+        assert!(!cleared_on_partial, "backup MUST be retained on partial error");
+        assert_eq!(partial_rep.failed_items.len(), 1);
+        assert_eq!(partial_rep.restored_entries, 2);
+
+        // Delete again and test full successful restore clears backup
+        hkcu.delete_subkey_all(&root_subkey).expect("delete tree again");
+        let full_backup = RegistryBackup {
+            timestamp: "test".to_string(),
+            entry_count: entries.len(),
+            operation_id: "full".to_string(),
+            operation_label: "Full Op".to_string(),
+            entries,
+        };
+        let mut cleared_on_full = false;
+        let full_rep = restore_backup_with_clear(&full_backup, || {
+            cleared_on_full = true;
+            Ok(())
+        })
+        .expect("full report ok");
+        assert!(full_rep.is_complete_success());
+        assert!(!full_rep.backup_retained);
+        assert!(cleared_on_full, "backup MUST clear only after 100% success");
+
+        // Verify restored values, nested child key, and types
+        let r_root = hkcu
+            .open_subkey_with_flags(&root_subkey, access_flags(KEY_READ, false))
+            .expect("root restored");
+        assert_eq!(r_root.get_value::<String, _>("StrVal").unwrap(), "Hello");
+        assert_eq!(r_root.get_value::<u32, _>("NumVal").unwrap(), 42u32);
+        let r_child = r_root
+            .open_subkey_with_flags("Child", access_flags(KEY_READ, false))
+            .expect("child restored");
+        let bin = r_child.get_raw_value("BinVal").expect("bin restored");
+        assert_eq!(bin.vtype, RegType::REG_BINARY);
+        assert_eq!(&*bin.bytes, &[1, 2, 3, 4]);
+        let r_single = hkcu
+            .open_subkey_with_flags(&single_val_key, access_flags(KEY_READ, false))
+            .expect("single restored");
+        assert_eq!(r_single.get_value::<String, _>("Keep").unwrap(), "Value123");
+
+        // Verify WOW64 flag mapping is distinct on 64-bit Windows
+        assert_ne!(access_flags(KEY_READ, true), access_flags(KEY_READ, false));
     }
 }

@@ -5,23 +5,25 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, Rect, RichText, Stroke, StrokeKind};
 
-use crate::config::MapColorScheme;
+use crate::config::{MapColorScheme, ScanPerfProfile};
 use crate::disk_analyzer::model::extract_ext_lower;
 use crate::disk_analyzer::model::map_theme_style;
 use crate::disk_analyzer::{
-    classify_path_safety, clipboard_has_files, combine_risk, ext_description,
-    format_node_details_clipboard, format_unix_datetime, lookup_file_knowledge, open_cmd_in_dir,
-    open_https_url, set_clipboard_files, show_in_explorer, ClipboardFileOp, DefenderVerdict,
-    DiffKind, DiskContextMenuState, ExtSortCol, HitArc, LookupKind, MapMode, MapRenderKey,
-    PathSafety, ScanSnapshot, ScanTarget, SignatureStatus, SizeMode, SmartRemovalMode,
-    TreeSortCol, NO_NODE,
+    classify_path_safety, clear_kb_overlay, clipboard_has_files, combine_risk,
+    detect_path_masquerading, ext_description, format_node_details_clipboard, format_unix_datetime,
+    install_verified_kb_overlay, kb_overlay_info, lookup_file_knowledge, open_cmd_in_dir,
+    open_https_url, set_clipboard_files, show_in_explorer, ClipboardFileOp, CyberVerdict,
+    DefenderVerdict, DeletionSafety, DiffKind, DiskContextMenuState, ExtSortCol, FsWatchEngine,
+    FsWatchStatus, HitArc, LocalFileInspection, LookupKind, MapMode, MapRenderKey, PathSafety,
+    ScanSnapshot, ScanTarget, SignatureStatus, SizeMode, SmartRemovalMode, TreeSortCol,
+    KB_DATA_VERSION, KB_SCHEMA_VERSION, NO_NODE,
 };
 use crate::uninstaller::traces::{TraceConfidence, TraceKind};
-use crate::i18n::{format_size_unit, tr, Language, SizeUnit};
+use crate::i18n::{format_bytes_lang, format_size_unit, tr, Language, SizeUnit};
 use crate::theme::{font_bold, font_regular, font_semibold, lerp_color, ThemePalette};
 use crate::tweaks::cleanup::open_folder_in_explorer;
 use crate::tweaks::RiskLevel;
-use crate::ui::{icons, layout_single_line_ellipsis, HoverInfo, TrixApp};
+use crate::ui::{fit_modal_size, icons, layout_single_line_ellipsis, HoverInfo, TrixApp};
 
 const GOLDEN_FOLDER: Color32 = Color32::from_rgb(232, 185, 49);
 
@@ -138,6 +140,7 @@ pub(crate) fn hover_info_for_node(
     size_mode: SizeMode,
     size_unit: SizeUnit,
     lang: Language,
+    local_inspect: Option<&LocalFileInspection>,
 ) -> HoverInfo {
     let Some(node) = snap.nodes.get(node_id as usize) else {
         return HoverInfo {
@@ -145,10 +148,13 @@ pub(crate) fn hover_info_for_node(
             description: String::new(),
             warning: None,
             risk: RiskLevel::Safe,
+            deletion_safety: None,
+            cyber_verdict: None,
             detail: None,
         };
     };
     let name = snap.node_name(node_id).to_string();
+    let name_low = name.trim().trim_end_matches('\\').to_lowercase();
     let path = snap.node_path(node_id);
     let safety = classify_path_safety(&path);
     let ext_lower = if node.is_dir() {
@@ -156,11 +162,44 @@ pub(crate) fn hover_info_for_node(
     } else {
         extract_ext_lower(&name)
     };
+    let matching_insp = local_inspect.filter(|i| i.path.eq_ignore_ascii_case(&path));
     let kb = lookup_file_knowledge(&name, &path, node.is_dir(), &ext_lower, lang);
-    let combined_risk = match kb {
+    let mut del_safety = DeletionSafety::from_path_safety(&safety);
+    if let Some(ref k) = kb {
+        del_safety = DeletionSafety::combine(del_safety, k.deletion_safety);
+    }
+    if let Some(insp) = matching_insp {
+        del_safety = DeletionSafety::combine(del_safety, insp.deletion_safety);
+    }
+    let quick_masq = if node.is_dir() {
+        None
+    } else {
+        detect_path_masquerading(
+            &name_low,
+            &path,
+            matching_insp
+                .and_then(|i| i.pe_meta.as_ref())
+                .and_then(|p| p.original_name.as_deref()),
+            lang,
+        )
+    };
+    if quick_masq.is_some() {
+        del_safety = DeletionSafety::combine(del_safety, DeletionSafety::Caution);
+    }
+    let cyber_verdict = if node.is_dir() {
+        None
+    } else if let Some(insp) = matching_insp {
+        Some(insp.cyber_verdict)
+    } else if quick_masq.is_some() {
+        Some(CyberVerdict::Suspicious)
+    } else {
+        Some(CyberVerdict::InsufficientData)
+    };
+    let combined_risk = match kb.as_ref() {
         Some(k) => combine_risk(safety.risk_level(), k.risk),
         None => safety.risk_level(),
     };
+    let combined_risk = combine_risk(combined_risk, del_safety.to_legacy_risk());
 
     let root_tot = snap.root_size(size_mode).max(1) as f64;
     let parent_tot = if node.parent != NO_NODE {
@@ -204,7 +243,7 @@ pub(crate) fn hover_info_for_node(
     }
 
     let mut desc = String::new();
-    if let Some(k) = kb {
+    if let Some(ref k) = kb {
         desc.push_str(&format!("[{}] {}\n\n", k.category_label, k.purpose));
     }
     if node.is_dir() {
@@ -249,13 +288,22 @@ pub(crate) fn hover_info_for_node(
             reason_en,
         } => Some(tr(lang, reason_ru, reason_en).to_string()),
     };
-    let warning = match (safety_warn, kb.map(|k| k.deletion_advice)) {
-        (Some(sw), Some(adv)) if !sw.contains(adv) && !adv.contains(sw.as_str()) => {
-            Some(format!("{sw}\n{adv}"))
+    let mut warn_parts: Vec<String> = Vec::new();
+    if let Some(m) = quick_masq {
+        warn_parts.push(m);
+    }
+    if let Some(sw) = safety_warn {
+        warn_parts.push(sw);
+    }
+    if let Some(ref k) = kb {
+        if !warn_parts.iter().any(|w| w.contains(&k.deletion_advice) || k.deletion_advice.contains(w.as_str())) {
+            warn_parts.push(k.deletion_advice.clone());
         }
-        (Some(sw), _) => Some(sw),
-        (None, Some(adv)) => Some(adv.to_string()),
-        (None, None) => None,
+    }
+    let warning = if warn_parts.is_empty() {
+        None
+    } else {
+        Some(warn_parts.join("\n"))
     };
 
     HoverInfo {
@@ -263,6 +311,8 @@ pub(crate) fn hover_info_for_node(
         description: desc,
         warning,
         risk: combined_risk,
+        deletion_safety: Some(del_safety),
+        cyber_verdict,
         detail: Some(path),
     }
 }
@@ -403,8 +453,18 @@ fn render_target_popup(
     let mut action_pick_mft = false;
     let mut action_pick_csv = false;
 
-    let popup_w = anchor_rect.width().max(232.0);
-    let pos = egui::pos2(anchor_rect.left(), (anchor_rect.top() - 6.0).max(40.0));
+    let screen = ctx.screen_rect();
+    let popup_w = anchor_rect
+        .width()
+        .max(232.0)
+        .min((screen.width() - 24.0).max(200.0));
+    let max_popup_h = (anchor_rect.top() - 24.0).clamp(120.0, 380.0);
+    let pos = egui::pos2(
+        anchor_rect
+            .left()
+            .clamp(8.0, (screen.width() - popup_w - 8.0).max(8.0)),
+        (anchor_rect.top() - 6.0).max(40.0),
+    );
 
     let area_resp = egui::Area::new(egui::Id::new("disk_target_popup_menu"))
         .order(egui::Order::Foreground)
@@ -429,6 +489,11 @@ fn render_target_popup(
                 })
                 .show(ui, |ui| {
                     ui.set_width(popup_w - 12.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("da_target_popup_scroll")
+                        .max_height(max_popup_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
 
                     for vol in &app.disk.volumes {
@@ -468,23 +533,31 @@ fn render_target_popup(
                         } else {
                             palette.text_muted
                         };
+                        let media_lbl = vol.media_type.short_label();
+                        let meta_txt = match (media_lbl.is_empty(), vol.fs.is_empty()) {
+                            (false, false) => format!("{media_lbl} · {}", vol.fs),
+                            (false, true) => media_lbl.to_string(),
+                            (true, false) => vol.fs.clone(),
+                            (true, true) => String::new(),
+                        };
+                        let right_reserve = if meta_txt.is_empty() { 16.0 } else { 96.0 };
                         let g = layout_single_line_ellipsis(
                             ui.painter(),
                             &row_txt,
                             font_semibold(12.0),
                             txt_col,
-                            (row_w - 64.0).max(60.0),
+                            (row_w - right_reserve).max(60.0),
                         );
                         ui.painter().galley(
                             egui::pos2(r.left() + 8.0, r.center().y - g.size().y * 0.5),
                             g,
                             txt_col,
                         );
-                        if vol.is_ready && !vol.fs.is_empty() {
+                        if vol.is_ready && !meta_txt.is_empty() {
                             ui.painter().text(
                                 egui::pos2(r.right() - 8.0, r.center().y),
                                 egui::Align2::RIGHT_CENTER,
-                                &vol.fs,
+                                &meta_txt,
                                 font_regular(10.2),
                                 if is_sel {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 210)
@@ -547,6 +620,7 @@ fn render_target_popup(
                             }
                         }
                     }
+                        });
                 });
         });
 
@@ -595,10 +669,11 @@ fn render_disk_settings_popup(
     palette: ThemePalette,
 ) {
     let lang = app.config.language;
-    let popup_w = 340.0_f32;
     let screen = ctx.screen_rect();
+    let popup_w = 340.0_f32.min((screen.width() - 24.0).max(240.0));
     let x = (anchor_rect.right() - popup_w).clamp(12.0, (screen.width() - popup_w - 12.0).max(12.0));
-    let y = (anchor_rect.bottom() + 6.0).min((screen.height() - 120.0).max(40.0));
+    let y = (anchor_rect.bottom() + 6.0).min((screen.height() - 160.0).max(24.0));
+    let max_popup_h = (screen.height() - y - 24.0).clamp(140.0, 580.0);
     let mut changed_cfg = false;
     let mut recolor_to: Option<MapColorScheme> = None;
     let mut open_filter = false;
@@ -626,6 +701,11 @@ fn render_disk_settings_popup(
                 })
                 .show(ui, |ui| {
                     ui.set_width(popup_w - 16.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("da_settings_popup_scroll")
+                        .max_height(max_popup_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
 
                     let menu_row = |ui: &mut egui::Ui,
@@ -664,16 +744,42 @@ fn render_disk_settings_popup(
                                 palette.accent_hover,
                             );
                         }
-                        ui.painter().text(
-                            egui::pos2(r.left() + 24.0, r.center().y),
-                            egui::Align2::LEFT_CENTER,
+                        let sc_w = if shortcut.is_empty() {
+                            0.0
+                        } else {
+                            ui.painter()
+                                .layout_no_wrap(
+                                    shortcut.to_owned(),
+                                    font_regular(10.2),
+                                    palette.text_muted,
+                                )
+                                .size()
+                                .x
+                                + 14.0
+                        };
+                        let lbl_max = (rw - 30.0 - sc_w).max(40.0);
+                        let lbl_col = if enabled {
+                            palette.text_primary
+                        } else {
+                            palette.text_muted
+                        };
+                        let lg = layout_single_line_ellipsis(
+                            ui.painter(),
                             label,
                             font_regular(11.6),
-                            if enabled {
-                                palette.text_primary
-                            } else {
-                                palette.text_muted
-                            },
+                            lbl_col,
+                            lbl_max,
+                        );
+                        let truncated = ui
+                            .painter()
+                            .layout_no_wrap(label.to_owned(), font_regular(11.6), lbl_col)
+                            .size()
+                            .x
+                            > lbl_max;
+                        ui.painter().galley(
+                            egui::pos2(r.left() + 24.0, r.center().y - lg.size().y * 0.5),
+                            lg,
+                            lbl_col,
                         );
                         if !shortcut.is_empty() {
                             ui.painter().text(
@@ -684,7 +790,11 @@ fn render_disk_settings_popup(
                                 palette.text_muted,
                             );
                         }
-                        enabled && resp.clicked()
+                        let clicked = enabled && resp.clicked();
+                        if truncated {
+                            resp.on_hover_text(label);
+                        }
+                        clicked
                     };
 
                     // 1. Units radio group (matching WizTree Screen 3)
@@ -824,7 +934,46 @@ fn render_disk_settings_popup(
                     ui.separator();
                     ui.add_space(4.0);
 
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "Профиль потоков сканирования:",
+                            "Scan thread profile:",
+                        ))
+                        .font(font_semibold(11.2))
+                        .color(palette.text_secondary),
+                    );
                     ui.add_space(4.0);
+                    let prof_w = ((popup_w - 36.0) * 0.25).max(52.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for &prof in &ScanPerfProfile::ALL {
+                            let active = app.config.disk_settings.scan_perf_profile == prof;
+                            let btn = styled_pill_toggle(
+                                ui,
+                                prof.label(lang),
+                                active,
+                                prof_w,
+                                24.0,
+                                palette,
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Авто: HDD — 1-2 потока без конкуренции, SSD — параллельно, LAN — мягкий конвейер.",
+                                "Auto: HDD uses 1-2 sequential streams, SSD runs in parallel, LAN uses mild pipelining.",
+                            ));
+                            if btn.clicked() && app.config.disk_settings.scan_perf_profile != prof {
+                                app.config.disk_settings.scan_perf_profile = prof;
+                                app.disk.scan_perf_profile = prof;
+                                changed_cfg = true;
+                            }
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
                     ui.label(
                         RichText::new(tr(lang, "Темы карты (градиенты и рамки):", "Map themes (gradients & gaps):"))
                             .font(font_semibold(11.2))
@@ -902,6 +1051,80 @@ fn render_disk_settings_popup(
                         ui.add_space(4.0);
                     }
 
+                    // Offline File Knowledge Base info & optional verified overlay
+                    let overlay = kb_overlay_info();
+                    let kb_line = match &overlay {
+                        Some(ov) => match lang {
+                            Language::Ru => format!(
+                                "База файлов: v{KB_DATA_VERSION} + пакет {} ({} хэш., {} имён)",
+                                ov.data_version, ov.hash_count, ov.file_count
+                            ),
+                            Language::En => format!(
+                                "File KB: v{KB_DATA_VERSION} + overlay {} ({} hashes, {} names)",
+                                ov.data_version, ov.hash_count, ov.file_count
+                            ),
+                        },
+                        None => match lang {
+                            Language::Ru => format!(
+                                "База файлов: встроенная v{KB_DATA_VERSION} (схема v{KB_SCHEMA_VERSION})"
+                            ),
+                            Language::En => format!(
+                                "File KB: built-in v{KB_DATA_VERSION} (schema v{KB_SCHEMA_VERSION})"
+                            ),
+                        },
+                    };
+                    ui.add_space(4.0);
+                    let kb_sep = ui.available_width();
+                    let (ksr, _) = ui.allocate_exact_size(egui::vec2(kb_sep, 1.0), egui::Sense::hover());
+                    ui.painter().line_segment(
+                        [ksr.left_center(), ksr.right_center()],
+                        Stroke::new(1.0_f32, palette.border_subtle),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(kb_line)
+                            .font(font_regular(10.8))
+                            .color(palette.text_muted),
+                    );
+                    if menu_row(
+                        ui,
+                        false,
+                        tr(lang, "Импорт пакета базы знаний (.zst)...", "Import KB overlay bundle (.zst)..."),
+                        "",
+                        true,
+                    ) {
+                        app.disk.kb_import_modal_open = true;
+                        app.disk.kb_import_error = None;
+                        app.disk.disk_settings_menu_open = false;
+                        return;
+                    }
+                    if overlay.is_some()
+                        && menu_row(
+                            ui,
+                            false,
+                            tr(lang, "Сбросить пакет базы знаний", "Clear KB overlay"),
+                            "",
+                            true,
+                        )
+                    {
+                        match clear_kb_overlay() {
+                            Ok(_) => {
+                                app.disk.local_inspect_cache.clear();
+                                app.disk.active_local_inspect = None;
+                                app.push_toast(
+                                    true,
+                                    tr(
+                                        lang,
+                                        "Пользовательский пакет удалён — используется встроенная база.",
+                                        "KB overlay removed — reverted to built-in offline KB.",
+                                    )
+                                    .to_string(),
+                                );
+                            }
+                            Err(e) => app.push_toast(false, e),
+                        }
+                    }
+
                     ui.add_space(3.0);
                     if menu_row(
                         ui,
@@ -912,6 +1135,7 @@ fn render_disk_settings_popup(
                     ) {
                         open_app_settings = true;
                     }
+                        });
                 });
         });
 
@@ -921,7 +1145,9 @@ fn render_disk_settings_popup(
         changed_cfg = true;
     }
     if changed_cfg {
-        let _ = app.config.save();
+        if let Err(err) = app.config.save() {
+            app.push_toast(false, err);
+        }
     }
     if open_filter {
         app.disk.focus_search_requested = true;
@@ -1291,16 +1517,22 @@ pub fn render(
     }
     if ctx.input(|i| i.key_pressed(egui::Key::F8)) {
         app.config.disk_settings.show_file_types = !app.config.disk_settings.show_file_types;
-        let _ = app.config.save();
+        if let Err(err) = app.config.save() {
+            app.push_toast(false, err);
+        }
     }
     if ctx.input(|i| i.key_pressed(egui::Key::F9)) {
         app.config.disk_settings.show_treemap = !app.config.disk_settings.show_treemap;
-        let _ = app.config.save();
+        if let Err(err) = app.config.save() {
+            app.push_toast(false, err);
+        }
     }
     if ctx.input(|i| i.modifiers.ctrl && i.modifiers.alt && i.key_pressed(egui::Key::F)) {
         app.config.disk_settings.show_map_labels = !app.config.disk_settings.show_map_labels;
         app.disk.last_render_key = None;
-        let _ = app.config.save();
+        if let Err(err) = app.config.save() {
+            app.push_toast(false, err);
+        }
     }
 
     if !text_focused
@@ -1413,70 +1645,164 @@ pub fn render(
     let mut trigger_toggle_target = false;
     let mut gear_rect = Rect::NOTHING;
 
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(tr(lang, "Анализ диска", "Disk Analyzer"))
-                    .font(font_bold(24.0))
-                    .color(palette.text_primary),
-            );
-            ui.add_space(2.0);
-            let sub = if app.disk.is_scanning {
-                let recs = app.disk.scan_progress_records.load(Ordering::Relaxed);
-                let ms = app
-                    .disk
-                    .scan_started_at
-                    .map(|t| t.elapsed().as_millis() as u64)
-                    .unwrap_or(0);
-                match lang {
-                    Language::Ru => format!(
-                        "Сканирование... обработано: {} • {}",
-                        format_count(recs),
-                        format_elapsed(ms, lang)
-                    ),
-                    Language::En => format!(
-                        "Scanning... processed: {} • {}",
-                        format_count(recs),
-                        format_elapsed(ms, lang)
-                    ),
-                }
-            } else if let Some(ref snap) = app.disk.active_snapshot {
-                let sz = format_size_unit(snap.root_size(app.disk.size_mode), size_unit, lang);
-                match lang {
-                    Language::Ru => format!(
-                        "{} • {} • {} файлов • {} • {}",
-                        snap.target_label,
-                        snap.scan_engine.label(lang),
-                        format_count(snap.scanned_files),
-                        sz,
-                        format_elapsed(snap.elapsed_ms, lang)
-                    ),
-                    Language::En => format!(
-                        "{} • {} • {} files • {} • {}",
-                        snap.target_label,
-                        snap.scan_engine.label(lang),
-                        format_count(snap.scanned_files),
-                        sz,
-                        format_elapsed(snap.elapsed_ms, lang)
-                    ),
-                }
-            } else {
+    // 1. Responsive Page Header (title + subtitle + pill buttons wrap cleanly below 780pt)
+    let hdr_avail_w = ui.available_width();
+    let stack_hdr = hdr_avail_w < 780.0;
+    let sub_text = if app.disk.is_scanning {
+        let recs = app.disk.scan_progress_records.load(Ordering::Relaxed);
+        let ms = app
+            .disk
+            .scan_started_at
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        match lang {
+            Language::Ru => format!(
+                "Сканирование... обработано: {} • {}",
+                format_count(recs),
+                format_elapsed(ms, lang)
+            ),
+            Language::En => format!(
+                "Scanning... processed: {} • {}",
+                format_count(recs),
+                format_elapsed(ms, lang)
+            ),
+        }
+    } else if let Some(ref snap) = app.disk.active_snapshot {
+        let sz = format_size_unit(snap.root_size(app.disk.size_mode), size_unit, lang);
+        let mut base = match lang {
+            Language::Ru => format!(
+                "{} • {} • {} файлов • {} • {}",
+                snap.target_label,
+                snap.scan_engine.label(lang),
+                format_count(snap.scanned_files),
+                sz,
+                format_elapsed(snap.elapsed_ms, lang)
+            ),
+            Language::En => format!(
+                "{} • {} • {} files • {} • {}",
+                snap.target_label,
+                snap.scan_engine.label(lang),
+                format_count(snap.scanned_files),
+                sz,
+                format_elapsed(snap.elapsed_ms, lang)
+            ),
+        };
+        match &app.disk.watch_status {
+            FsWatchStatus::Active {
+                engine: FsWatchEngine::UsnJournal,
+                ..
+            } => base.push_str(" • ● USN"),
+            FsWatchStatus::Active {
+                engine: FsWatchEngine::DirectoryChanges,
+                ..
+            } => base.push_str(" • ● Live"),
+            FsWatchStatus::Lost { .. } => base.push_str(tr(
+                lang,
+                " • ⚠ Журнал сброшен — обновите скан",
+                " • ⚠ Watch lost — rescan",
+            )),
+            FsWatchStatus::Unavailable { .. } | FsWatchStatus::Inactive => {}
+        }
+        base
+    } else {
+        tr(
+            lang,
+            "Выберите диск или перетащите папку прямо в окно программы.",
+            "Pick a drive or drag and drop a folder into the window.",
+        )
+        .to_string()
+    };
+    let sub_color = if matches!(app.disk.watch_status, FsWatchStatus::Lost { .. }) {
+        palette.warning
+    } else {
+        palette.text_muted
+    };
+    let mut sub_tip_lines = Vec::new();
+    if !app.disk.is_scanning {
+        if let Some(ref p) = app.disk.last_scan_profile {
+            let media = p.media_type.short_label();
+            let media_s = if media.is_empty() { "?" } else { media };
+            let ram_mb = p.estimated_ram_bytes as f64 / (1024.0 * 1024.0);
+            let read_mb = p.bytes_read as f64 / (1024.0 * 1024.0);
+            sub_tip_lines.push(match lang {
+                Language::Ru => format!(
+                    "Носитель: {media_s} • потоков: {} • чанк: {} КБ • $BITMAP: {}\nЗаписей: {} • прочитано: {:.1} МБ • RAM: {:.1} МБ\nЧтение/парс: {} мс • дерево: {} мс • итог: {} мс (всего: {} мс)",
+                    p.threads_used,
+                    p.chunk_bytes / 1024,
+                    if p.bitmap_used { "да" } else { "нет" },
+                    format_count(p.records_total),
+                    read_mb,
+                    ram_mb,
+                    p.read_and_parse_ms,
+                    p.assemble_tree_ms,
+                    p.finalize_ms,
+                    p.total_ms,
+                ),
+                Language::En => format!(
+                    "Media: {media_s} • threads: {} • chunk: {} KB • $BITMAP: {}\nRecords: {} • read: {:.1} MB • RAM: {:.1} MB\nRead/parse: {} ms • tree: {} ms • finalize: {} ms (total: {} ms)",
+                    p.threads_used,
+                    p.chunk_bytes / 1024,
+                    if p.bitmap_used { "yes" } else { "no" },
+                    format_count(p.records_total),
+                    read_mb,
+                    ram_mb,
+                    p.read_and_parse_ms,
+                    p.assemble_tree_ms,
+                    p.finalize_ms,
+                    p.total_ms,
+                ),
+            });
+        }
+        match &app.disk.watch_status {
+            FsWatchStatus::Active {
+                engine: FsWatchEngine::UsnJournal,
+                label,
+            } => sub_tip_lines.push(
                 tr(
                     lang,
-                    "Выберите диск или перетащите папку прямо в окно программы.",
-                    "Pick a drive or drag and drop a folder into the window.",
+                    "Отслеживание изменений активно: NTFS USN Journal",
+                    "Live tracking active: NTFS USN Journal",
                 )
                 .to_string()
-            };
-            ui.label(
-                RichText::new(sub)
-                    .font(font_regular(12.3))
-                    .color(palette.text_muted),
-            );
-        });
+                    + &format!(" ({label})"),
+            ),
+            FsWatchStatus::Active {
+                engine: FsWatchEngine::DirectoryChanges,
+                label,
+            } => sub_tip_lines.push(
+                tr(
+                    lang,
+                    "Отслеживание изменений активно: ReadDirectoryChangesW",
+                    "Live tracking active: ReadDirectoryChangesW",
+                )
+                .to_string()
+                    + &format!(" ({label})"),
+            ),
+            FsWatchStatus::Lost {
+                reason_ru,
+                reason_en,
+            }
+            | FsWatchStatus::Unavailable {
+                reason_ru,
+                reason_en,
+            } => sub_tip_lines.push(match lang {
+                Language::Ru => reason_ru.clone(),
+                Language::En => reason_en.clone(),
+            }),
+            FsWatchStatus::Inactive => {}
+        }
+    }
+    let full_sub_tip = if sub_tip_lines.is_empty() {
+        sub_text.clone()
+    } else {
+        format!("{sub_text}\n{}", sub_tip_lines.join("\n"))
+    };
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Refresh / Stop pill
+    let mut toggle_settings_req = false;
+    let mut open_dups_req = false;
+    let mut open_snaps_req = false;
+    let mut draw_hdr_pills = |ui: &mut egui::Ui, rtl: bool, next_hovered: &mut Option<HoverInfo>| {
+        let mut draw_refresh = |ui: &mut egui::Ui| -> bool {
             let (btn_lbl, is_stop) = if app.disk.is_scanning {
                 (tr(lang, "Стоп", "Stop"), true)
             } else {
@@ -1548,10 +1874,9 @@ pub fn render(
                     trigger_refresh = true;
                 }
             }
-
-            ui.add_space(6.0);
-
-            // WizTree-style Gear Settings Pill (34x34)
+            false
+        };
+        let mut draw_gear = |ui: &mut egui::Ui, next_hovered: &mut Option<HoverInfo>| {
             let (gr, gresp) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
             let gresp = gresp.on_hover_cursor(egui::CursorIcon::PointingHand);
             gear_rect = gr;
@@ -1609,17 +1934,16 @@ pub fn render(
                     .to_string(),
                     warning: None,
                     risk: RiskLevel::Safe,
+                    deletion_safety: None,
+                    cyber_verdict: None,
                     detail: None,
                 });
             }
             if gresp.clicked() {
-                app.disk.disk_settings_menu_open = !app.disk.disk_settings_menu_open;
-                app.disk.target_menu_open = false;
+                toggle_settings_req = true;
             }
-
-            ui.add_space(6.0);
-
-            // Duplicates pill (unified 34px height, 12.2 semibold font, 8px radius)
+        };
+        let mut draw_dups = |ui: &mut egui::Ui, next_hovered: &mut Option<HoverInfo>| {
             let dup_count = app.disk.dup_report.as_ref().map(|r| r.groups.len()).unwrap_or(0);
             let dup_label = if dup_count > 0 {
                 format!("{} ({dup_count})", tr(lang, "Дубликаты", "Duplicates"))
@@ -1648,17 +1972,16 @@ pub fn render(
                     .to_string(),
                     warning: None,
                     risk: RiskLevel::Safe,
+                    deletion_safety: None,
+                    cyber_verdict: None,
                     detail: None,
                 });
             }
             if dup_btn.clicked() {
-                app.disk.duplicates_modal_open = true;
-                app.disk.disk_settings_menu_open = false;
+                open_dups_req = true;
             }
-
-            ui.add_space(6.0);
-
-            // Snapshots / Diff pill (unified 34px height, 12.2 semibold font, 8px radius)
+        };
+        let mut draw_snaps = |ui: &mut egui::Ui, next_hovered: &mut Option<HoverInfo>| {
             let has_base = app.disk.baseline_snapshot.is_some();
             let diff_label = if has_base {
                 format!("● {}", tr(lang, "Снимки / Diff", "Snapshots / Diff"))
@@ -1687,17 +2010,16 @@ pub fn render(
                     .to_string(),
                     warning: None,
                     risk: RiskLevel::Safe,
+                    deletion_safety: None,
+                    cyber_verdict: None,
                     detail: None,
                 });
             }
             if diff_btn.clicked() {
-                app.disk.snapshots_modal_open = true;
-                app.disk.disk_settings_menu_open = false;
+                open_snaps_req = true;
             }
-
-            ui.add_space(6.0);
-
-            // Drive quick-selector pill (unified 34px height, 12.2 semibold font, 8px radius)
+        };
+        let mut draw_drv = |ui: &mut egui::Ui, next_hovered: &mut Option<HoverInfo>| {
             let drv_lbl = app
                 .disk
                 .selected_target
@@ -1731,14 +2053,102 @@ pub fn render(
                     .to_string(),
                     warning: None,
                     risk: RiskLevel::Safe,
+                    deletion_safety: None,
+                    cyber_verdict: None,
                     detail: app.disk.selected_target.as_ref().map(|t| t.full_tooltip(lang)),
                 });
             }
             if drv_btn.clicked() {
                 trigger_toggle_target = true;
             }
+        };
+
+        if rtl {
+            let _ = draw_refresh(ui);
+            ui.add_space(6.0);
+            draw_gear(ui, next_hovered);
+            ui.add_space(6.0);
+            draw_dups(ui, next_hovered);
+            ui.add_space(6.0);
+            draw_snaps(ui, next_hovered);
+            ui.add_space(6.0);
+            draw_drv(ui, next_hovered);
+        } else {
+            draw_drv(ui, next_hovered);
+            draw_snaps(ui, next_hovered);
+            draw_dups(ui, next_hovered);
+            draw_gear(ui, next_hovered);
+            let _ = draw_refresh(ui);
+        }
+    };
+
+    if stack_hdr {
+        ui.label(
+            RichText::new(tr(lang, "Анализ диска", "Disk Analyzer"))
+                .font(font_bold(24.0))
+                .color(palette.text_primary),
+        );
+        ui.add_space(2.0);
+        let sg = layout_single_line_ellipsis(
+            ui.painter(),
+            &sub_text,
+            font_regular(12.2),
+            sub_color,
+            hdr_avail_w,
+        );
+        let (sr, sresp) = ui.allocate_exact_size(
+            egui::vec2(hdr_avail_w, sg.size().y.max(16.0)),
+            egui::Sense::hover(),
+        );
+        ui.painter().galley(sr.min, sg, sub_color);
+        sresp.on_hover_text(&full_sub_tip);
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.y = 6.0;
+            draw_hdr_pills(ui, false, next_hovered);
         });
-    });
+    } else {
+        ui.horizontal(|ui| {
+            let sub_max = (hdr_avail_w - 498.0).max(140.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, "Анализ диска", "Disk Analyzer"))
+                        .font(font_bold(24.0))
+                        .color(palette.text_primary),
+                );
+                ui.add_space(2.0);
+                let sg = layout_single_line_ellipsis(
+                    ui.painter(),
+                    &sub_text,
+                    font_regular(12.3),
+                    sub_color,
+                    sub_max,
+                );
+                let (sr, sresp) = ui.allocate_exact_size(
+                    egui::vec2(sg.size().x.min(sub_max), sg.size().y.max(16.0)),
+                    egui::Sense::hover(),
+                );
+                ui.painter().galley(sr.min, sg, sub_color);
+                sresp.on_hover_text(&full_sub_tip);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_hdr_pills(ui, true, next_hovered);
+            });
+        });
+    }
+    if toggle_settings_req {
+        app.disk.disk_settings_menu_open = !app.disk.disk_settings_menu_open;
+        app.disk.target_menu_open = false;
+    }
+    if open_dups_req {
+        app.disk.duplicates_modal_open = true;
+        app.disk.disk_settings_menu_open = false;
+    }
+    if open_snaps_req {
+        app.disk.snapshots_modal_open = true;
+        app.disk.disk_settings_menu_open = false;
+    }
 
     if app.disk.disk_settings_menu_open && gear_rect != Rect::NOTHING {
         render_disk_settings_popup(app, &ctx, gear_rect, palette);
@@ -1806,8 +2216,9 @@ pub fn render(
     ui.add_space(10.0);
 
     // 3. Central Card (Top: Monotone Tree + File Types, Draggable Splitter, Bottom: Live Map)
-    let bottom_bar_h = 52.0;
-    let card_h = (ui.available_height() - bottom_bar_h).max(260.0);
+    let stack_bottom = ui.available_width() < 740.0;
+    let bottom_bar_h = if stack_bottom { 82.0 } else { 52.0 };
+    let card_h = (ui.available_height() - bottom_bar_h - 10.0).max(150.0);
 
     let mut drill_req: Option<u32> = None;
     let mut select_req: Option<u32> = None;
@@ -1896,7 +2307,9 @@ pub fn render(
                                 );
                                 ui.add_space(16.0);
                                 let mut quick_target: Option<ScanTarget> = None;
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.spacing_mut().item_spacing.y = 6.0;
                                     for vol in
                                         app.disk.volumes.iter().filter(|v| v.is_ready).take(5)
                                     {
@@ -1949,18 +2362,9 @@ pub fn render(
                 0.0
             };
 
+            let (show_file_types, tree_w, ext_w) =
+                compute_disk_split_widths(inner_w, show_file_types, app.disk.split_horizontal_ratio);
             let v_split_w = if show_file_types { 8.0_f32 } else { 0.0_f32 };
-            let tree_w = if show_file_types {
-                ((inner_w - v_split_w) * app.disk.split_horizontal_ratio)
-                    .clamp(240.0, (inner_w - v_split_w - 180.0).max(240.0))
-            } else {
-                inner_w
-            };
-            let ext_w = if show_file_types {
-                (inner_w - v_split_w - tree_w).max(160.0)
-            } else {
-                0.0
-            };
 
             // Top split row: Monotone Folder Tree | Vertical Splitter | Monotone File Types Table
             ui.allocate_ui_with_layout(
@@ -1974,7 +2378,19 @@ pub fn render(
                         egui::vec2(tree_w, top_h),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
+                            ui.set_clip_rect(ui.max_rect());
                             let bc_h = 26.0;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(tree_w, bc_h),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_clip_rect(ui.max_rect());
+                                    egui::ScrollArea::horizontal()
+                                        .id_salt("da_breadcrumbs_hscroll")
+                                        .max_width(tree_w)
+                                        .max_height(bc_h)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let can_up = snap
                                     .nodes
@@ -2005,29 +2421,50 @@ pub fn render(
                                     }
                                     let is_last = show_from + i + 1 == chain.len();
                                     let lbl = snap.node_name(nid);
-                                    let btn = ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(lbl)
-                                                    .font(if is_last {
-                                                        font_semibold(11.5)
-                                                    } else {
-                                                        font_regular(11.5)
-                                                    })
-                                                    .color(if is_last {
-                                                        palette.text_primary
-                                                    } else {
-                                                        palette.accent_hover
-                                                    }),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let col = if is_last {
+                                        palette.text_primary
+                                    } else {
+                                        palette.accent_hover
+                                    };
+                                    let font = if is_last {
+                                        font_semibold(11.5)
+                                    } else {
+                                        font_regular(11.5)
+                                    };
+                                    let seg_g = layout_single_line_ellipsis(
+                                        ui.painter(),
+                                        lbl,
+                                        font,
+                                        col,
+                                        140.0,
+                                    );
+                                    let (sr, btn) = ui.allocate_exact_size(
+                                        egui::vec2(seg_g.size().x + 4.0, 20.0),
+                                        if is_last {
+                                            egui::Sense::hover()
+                                        } else {
+                                            egui::Sense::click()
+                                        },
+                                    );
+                                    let btn = if is_last {
+                                        btn
+                                    } else {
+                                        btn.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    };
+                                    ui.painter().galley(
+                                        egui::pos2(sr.left() + 2.0, sr.center().y - seg_g.size().y * 0.5),
+                                        seg_g,
+                                        col,
+                                    );
+                                    btn.clone().on_hover_text(lbl);
                                     if btn.clicked() && !is_last {
                                         drill_req = Some(nid);
                                     }
                                 }
                             });
+                                });
+                                },
+                            );
                             ui.add_space(3.0);
 
                             let hdr_h = 24.0;
@@ -2048,10 +2485,12 @@ pub fn render(
                                 &mut rows,
                             );
 
+                            let tree_area_h = (top_h - bc_h - 4.0).max(56.0);
                             egui::ScrollArea::horizontal()
                                 .id_salt("disk_tree_hscroll")
-                                .auto_shrink([false, false])
+                                .auto_shrink([false, true])
                                 .max_width(tree_w)
+                                .max_height(tree_area_h)
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 0.0;
                                     draw_interactive_headers(
@@ -2226,32 +2665,77 @@ pub fn render(
                                                                 );
                                                                 nx += 8.0;
                                                             }
+                                                            let node_state = snap
+                                                                .nodes
+                                                                .get(row.node_id as usize)
+                                                                .map(|n| n.state())
+                                                                .unwrap_or(
+                                                                    crate::disk_analyzer::model::FileNodeState::Active,
+                                                                );
+                                                            let display_name = if let Some(badge) =
+                                                                node_state.badge_label(lang)
+                                                            {
+                                                                format!(
+                                                                    "{} {badge}",
+                                                                    snap.node_name(row.node_id)
+                                                                )
+                                                            } else {
+                                                                snap.node_name(row.node_id)
+                                                                    .to_string()
+                                                            };
+                                                            let name_col = if !matches!(
+                                                                node_state,
+                                                                crate::disk_analyzer::model::FileNodeState::Active
+                                                            ) {
+                                                                palette.text_muted
+                                                            } else if is_sel {
+                                                                palette.text_primary
+                                                            } else {
+                                                                palette.text_secondary
+                                                            };
                                                             let max_nw =
                                                                 (cell.right() - nx - 6.0).max(16.0);
                                                             let ng = layout_single_line_ellipsis(
                                                                 ui.painter(),
-                                                                snap.node_name(row.node_id),
+                                                                &display_name,
                                                                 if row.is_dir {
                                                                     font_semibold(11.4)
                                                                 } else {
                                                                     font_regular(11.3)
                                                                 },
-                                                                if is_sel {
-                                                                    palette.text_primary
-                                                                } else {
-                                                                    palette.text_secondary
-                                                                },
+                                                                name_col,
                                                                 max_nw,
                                                             );
+                                                            let text_y =
+                                                                cell.center().y - ng.size().y * 0.5;
+                                                            let text_w = ng.size().x;
                                                             ui.painter().galley(
-                                                                egui::pos2(
-                                                                    nx,
-                                                                    cell.center().y
-                                                                        - ng.size().y * 0.5,
-                                                                ),
+                                                                egui::pos2(nx, text_y),
                                                                 ng,
-                                                                palette.text_primary,
+                                                                name_col,
                                                             );
+                                                            if matches!(
+                                                                node_state,
+                                                                crate::disk_analyzer::model::FileNodeState::MovedToRecycleBin
+                                                                    | crate::disk_analyzer::model::FileNodeState::PermanentlyDeleted
+                                                                    | crate::disk_analyzer::model::FileNodeState::RemovedFromSource
+                                                            ) {
+                                                                let strike_y = cell.center().y;
+                                                                ui.painter().line_segment(
+                                                                    [
+                                                                        egui::pos2(nx, strike_y),
+                                                                        egui::pos2(
+                                                                            (nx + text_w)
+                                                                                .min(cell.right() - 4.0),
+                                                                            strike_y,
+                                                                        ),
+                                                                    ],
+                                                                    Stroke::new(
+                                                                        1.0_f32,
+                                                                        palette.text_muted,
+                                                                    ),
+                                                                );
+                                                            }
                                                         }
                                                         TreeSortCol::Percent => {
                                                             let bar_c = if row.is_dir {
@@ -2396,6 +2880,7 @@ pub fn render(
                                                         size_mode,
                                                         size_unit,
                                                         lang,
+                                                        app.disk.active_local_inspect.as_ref(),
                                                     ));
                                                 }
                                                 if chev_clicked {
@@ -2465,6 +2950,7 @@ pub fn render(
                             egui::vec2(ext_w, top_h),
                             egui::Layout::top_down(egui::Align::LEFT),
                             |ui| {
+                                ui.set_clip_rect(ui.max_rect());
                                 let hdr_h = 24.0;
                                 let body_h = (top_h - hdr_h - 14.0).max(40.0);
                                 let tot_b = snap.root_size(size_mode).max(1) as f64;
@@ -2729,6 +3215,8 @@ pub fn render(
                                                             },
                                                             warning: None,
                                                             risk: RiskLevel::Safe,
+                                                            deletion_safety: None,
+                                                            cyber_verdict: None,
                                                             detail: None,
                                                         });
                                                     }
@@ -2785,9 +3273,9 @@ pub fn render(
                 egui::vec2(inner_w, map_h),
                 egui::Sense::click(),
             );
-            let ppp = ctx.pixels_per_point().clamp(1.0, 2.5);
-            let px_w = (map_rect.width() * ppp).round().clamp(64.0, 3200.0) as u32;
-            let px_h = (map_rect.height() * ppp).round().clamp(64.0, 2200.0) as u32;
+            let ppp = ctx.pixels_per_point().clamp(0.85, 3.0);
+            let px_w = (map_rect.width() * ppp).round().clamp(64.0, 3840.0) as u32;
+            let px_h = (map_rect.height() * ppp).round().clamp(64.0, 2400.0) as u32;
             let key = MapRenderKey {
                 snap_ptr: Arc::as_ptr(snap) as usize,
                 root_node: cur_root,
@@ -2854,7 +3342,19 @@ pub fn render(
 
                 // Hit-test pointer hover first so Sunburst center readout stays live
                 let mut hovered_free = false;
-                if let Some(pos) = map_resp.hover_pos() {
+                let any_overlay_open = app.disk.context_menu.is_some()
+                    || app.disk.target_menu_open
+                    || app.disk.disk_settings_menu_open
+                    || app.disk.loupe_menu_open
+                    || app.show_settings;
+                let effective_hover_pos = map_resp.hover_pos().or_else(|| {
+                    if any_overlay_open {
+                        None
+                    } else {
+                        ctx.pointer_hover_pos().filter(|p| map_rect.contains(*p))
+                    }
+                });
+                if let Some(pos) = effective_hover_pos {
                     let px = (pos.x - map_rect.left()) / sx;
                     let py = (pos.y - map_rect.top()) / sy;
                     if out.hit_free_space(px, py) {
@@ -2865,6 +3365,8 @@ pub fn render(
                             description: format_size_unit(snap.volume_free_bytes, size_unit, lang),
                             warning: None,
                             risk: RiskLevel::Safe,
+                            deletion_safety: None,
+                            cyber_verdict: None,
                             detail: None,
                         });
                     } else if let Some(hit_id) = out.hit_test(px, py) {
@@ -2876,6 +3378,7 @@ pub fn render(
                             size_mode,
                             size_unit,
                             lang,
+                            app.disk.active_local_inspect.as_ref(),
                         ));
                         if map_resp.double_clicked() {
                             drill_req = Some(hit_id);
@@ -3191,7 +3694,7 @@ pub fn render(
         );
     }
 
-    // 4. Bottom Control Bar
+    // 4. Bottom Control Bar (wraps cleanly onto 2 rows below 740pt)
     ui.add_space(10.0);
     egui::Frame::new()
         .fill(palette.bg_card)
@@ -3199,7 +3702,100 @@ pub fn render(
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 7))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            let status_data = app.disk.active_snapshot.as_ref().map(|snap| {
+                let mut parts = vec![match lang {
+                    Language::Ru => format!(
+                        "Файлов: {} • Папок: {}",
+                        format_count(snap.scanned_files),
+                        format_count(snap.scanned_dirs)
+                    ),
+                    Language::En => format!(
+                        "Files: {} • Folders: {}",
+                        format_count(snap.scanned_files),
+                        format_count(snap.scanned_dirs)
+                    ),
+                }];
+                if snap.cloud_placeholders > 0 {
+                    parts.push(match lang {
+                        Language::Ru => format!("Облачных: {}", snap.cloud_placeholders),
+                        Language::En => format!("Cloud stubs: {}", snap.cloud_placeholders),
+                    });
+                }
+                if snap.hardlink_dups > 0 {
+                    parts.push(match lang {
+                        Language::Ru => format!("Хардлинков: {}", snap.hardlink_dups),
+                        Language::En => format!("Hardlinks: {}", snap.hardlink_dups),
+                    });
+                }
+                if app.disk.session_recycled_bytes > 0 {
+                    let rs = format_bytes_lang(app.disk.session_recycled_bytes, lang);
+                    parts.push(match lang {
+                        Language::Ru => format!("В Корзине: {rs}"),
+                        Language::En => format!("Recycled: {rs}"),
+                    });
+                }
+                if app.disk.session_permanently_freed_bytes > 0 {
+                    let fs = format_bytes_lang(app.disk.session_permanently_freed_bytes, lang);
+                    parts.push(match lang {
+                        Language::Ru => format!("Освобождено: {fs}"),
+                        Language::En => format!("Freed: {fs}"),
+                    });
+                }
+                if let Some(ref p) = app.disk.last_scan_profile {
+                    let media = p.media_type.short_label();
+                    if !media.is_empty() {
+                        parts.push(format!("{media} ({}t)", p.threads_used));
+                    }
+                }
+                match &app.disk.watch_status {
+                    FsWatchStatus::Active {
+                        engine: FsWatchEngine::UsnJournal,
+                        ..
+                    } => parts.push("● USN".to_string()),
+                    FsWatchStatus::Active {
+                        engine: FsWatchEngine::DirectoryChanges,
+                        ..
+                    } => parts.push("● Live".to_string()),
+                    FsWatchStatus::Lost { .. } => {
+                        parts.push(tr(lang, "⚠ Сброс USN", "⚠ Watch lost").to_string())
+                    }
+                    FsWatchStatus::Unavailable { .. } | FsWatchStatus::Inactive => {}
+                }
+                let txt = parts.join(" • ");
+                let col = if matches!(app.disk.watch_status, FsWatchStatus::Lost { .. }) {
+                    palette.warning
+                } else {
+                    palette.text_muted
+                };
+                let tip = app.disk.last_scan_profile.as_ref().map(|p| {
+                    let ram_mb = p.estimated_ram_bytes as f64 / (1024.0 * 1024.0);
+                    match lang {
+                        Language::Ru => format!(
+                            "{txt}\nПрофиль: {} потоков, чанк {} КБ, $BITMAP: {}\nЧтение/парс: {} мс • дерево: {} мс • итог: {} мс • RAM: {:.1} МБ",
+                            p.threads_used,
+                            p.chunk_bytes / 1024,
+                            if p.bitmap_used { "да" } else { "нет" },
+                            p.read_and_parse_ms,
+                            p.assemble_tree_ms,
+                            p.finalize_ms,
+                            ram_mb
+                        ),
+                        Language::En => format!(
+                            "{txt}\nProfile: {} threads, chunk {} KB, $BITMAP: {}\nRead/parse: {} ms • tree: {} ms • finalize: {} ms • RAM: {:.1} MB",
+                            p.threads_used,
+                            p.chunk_bytes / 1024,
+                            if p.bitmap_used { "yes" } else { "no" },
+                            p.read_and_parse_ms,
+                            p.assemble_tree_ms,
+                            p.finalize_ms,
+                            ram_mb
+                        ),
+                    }
+                });
+                (txt, col, tip)
+            });
+
+            let mut draw_toggles = |ui: &mut egui::Ui| {
                 for mode in MapMode::ALL {
                     let active = app.disk.map_mode == mode;
                     let btn = styled_pill_toggle(ui, mode.label(), active, 74.0, 28.0, palette);
@@ -3211,11 +3807,9 @@ pub fn render(
                         }
                     }
                 }
-
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.label(RichText::new("|").color(palette.border));
-                ui.add_space(6.0);
-
+                ui.add_space(4.0);
                 for sm in [SizeMode::Physical, SizeMode::Logical] {
                     let active = app.disk.size_mode == sm;
                     let btn = styled_pill_toggle(ui, sm.label(lang), active, 86.0, 28.0, palette);
@@ -3225,46 +3819,84 @@ pub fn render(
                         app.disk.last_render_key = None;
                     }
                 }
+            };
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(ref snap) = app.disk.active_snapshot {
-                        let mut parts = vec![match lang {
-                            Language::Ru => format!(
-                                "Файлов: {} • Папок: {}",
-                                format_count(snap.scanned_files),
-                                format_count(snap.scanned_dirs)
-                            ),
-                            Language::En => format!(
-                                "Files: {} • Folders: {}",
-                                format_count(snap.scanned_files),
-                                format_count(snap.scanned_dirs)
-                            ),
-                        }];
-                        if snap.cloud_placeholders > 0 {
-                            parts.push(match lang {
-                                Language::Ru => format!("Облачных: {}", snap.cloud_placeholders),
-                                Language::En => format!("Cloud stubs: {}", snap.cloud_placeholders),
-                            });
-                        }
-                        if snap.hardlink_dups > 0 {
-                            parts.push(match lang {
-                                Language::Ru => format!("Хардлинков: {}", snap.hardlink_dups),
-                                Language::En => format!("Hardlinks: {}", snap.hardlink_dups),
-                            });
-                        }
-                        ui.label(
-                            RichText::new(parts.join(" • "))
-                                .font(font_regular(11.3))
-                                .color(palette.text_muted),
-                        );
+            if stack_bottom {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    draw_toggles(ui);
+                });
+                if let Some((txt, col, tip)) = status_data {
+                    ui.add_space(4.0);
+                    let w = ui.available_width();
+                    let g = layout_single_line_ellipsis(
+                        ui.painter(),
+                        &txt,
+                        font_regular(11.2),
+                        col,
+                        w,
+                    );
+                    let (sr, sresp) = ui.allocate_exact_size(
+                        egui::vec2(w, g.size().y.max(15.0)),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().galley(sr.min, g, col);
+                    sresp.on_hover_text(tip.unwrap_or(txt));
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    draw_toggles(ui);
+                    if let Some((txt, col, tip)) = status_data {
+                        let rem = ui.available_width().max(40.0) - 10.0;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let g = layout_single_line_ellipsis(
+                                ui.painter(),
+                                &txt,
+                                font_regular(11.3),
+                                col,
+                                rem.max(40.0),
+                            );
+                            let (sr, sresp) = ui.allocate_exact_size(
+                                egui::vec2(g.size().x.min(rem.max(40.0)), g.size().y.max(16.0)),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().galley(
+                                egui::pos2(sr.left(), sr.center().y - g.size().y * 0.5),
+                                g,
+                                col,
+                            );
+                            sresp.on_hover_text(tip.unwrap_or(txt));
+                        });
                     }
                 });
-            });
+            }
         });
 }
 
 fn g2_h_pad() -> f32 {
     12.5
+}
+
+/// Computes responsive tree / file-types split widths inside the Disk Analyzer central card.
+/// Below `540pt` inner width the secondary right-hand File Types table auto-hides so the tree stays usable.
+pub fn compute_disk_split_widths(
+    inner_w: f32,
+    user_show_file_types: bool,
+    split_ratio: f32,
+) -> (bool, f32, f32) {
+    let w = inner_w.max(160.0);
+    if !user_show_file_types || w < 540.0 {
+        return (false, w, 0.0);
+    }
+    let v_split_w = 8.0_f32;
+    let avail = (w - v_split_w).max(320.0);
+    let min_tree = 220.0_f32;
+    let min_ext = 150.0_f32;
+    let tree_w = (avail * split_ratio.clamp(0.25, 0.85))
+        .clamp(min_tree, (avail - min_ext).max(min_tree));
+    let ext_w = (avail - tree_w).max(min_ext).min(avail - min_tree);
+    (true, tree_w, ext_w.max(120.0))
 }
 
 /// Renders all Disk Analyzer native modals & rich context menu.
@@ -3274,7 +3906,199 @@ pub fn render_modals(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePalet
     render_duplicates_modal(app, ctx, palette);
     render_delete_confirm_modal(app, ctx, palette);
     render_smart_uninstall_modal(app, ctx, palette);
+    render_kb_import_modal(app, ctx, palette);
     render_context_menu(app, ctx, palette);
+}
+
+fn render_kb_import_modal(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePalette) {
+    if !app.disk.kb_import_modal_open {
+        return;
+    }
+    let lang = app.config.language;
+    let screen = ctx.screen_rect();
+    let (win_w, win_h) = fit_modal_size(screen, 520.0, 290.0, 300.0, 220.0);
+    let content_w = (win_w - 32.0).max(240.0);
+    let mut close = false;
+    let mut do_import = false;
+    let mut do_browse = false;
+
+    egui::Window::new(tr(
+        lang,
+        "Импорт проверенного пакета базы знаний",
+        "Import Verified Knowledge Base Bundle",
+    ))
+    .id(egui::Id::new("kb_import_modal_win"))
+    .collapsible(false)
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+    .fixed_size(egui::vec2(win_w, win_h))
+    .frame(
+        egui::Frame::new()
+            .fill(palette.bg_card)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(16)),
+    )
+    .show(ctx, |ui| {
+        ui.set_width(content_w);
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "Пакет (.zst) проверяется по SHA-256 и версии схемы ДО распаковки и сохраняется внутри .exe (поток NTFS ADS), без создания файлов рядом с программой.",
+                "The (.zst) bundle is verified by SHA-256 and schema version BEFORE decompression and stored inside the .exe (NTFS ADS) with no external files.",
+            ))
+            .font(font_regular(11.3))
+            .color(palette.text_secondary),
+        );
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(tr(lang, "Путь к файлу пакета:", "Bundle file path:"))
+                .font(font_semibold(11.5))
+                .color(palette.text_primary),
+        );
+        ui.horizontal(|ui| {
+            let input_w = (content_w - 98.0).max(120.0);
+            ui.add_sized(
+                [input_w, 28.0],
+                egui::TextEdit::singleline(&mut app.disk.kb_import_path)
+                    .hint_text(r"C:\path\to\kb_bundle.trixkb.zst"),
+            );
+            if styled_btn(
+                ui,
+                tr(lang, "Обзор...", "Browse..."),
+                88.0,
+                28.0,
+                palette.bg_elevated,
+                palette.border,
+                palette.text_primary,
+                11.4,
+                true,
+            )
+            .clicked()
+            {
+                do_browse = true;
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(tr(lang, "Ожидаемый SHA-256 (64 hex-символа):", "Expected SHA-256 (64 hex chars):"))
+                .font(font_semibold(11.5))
+                .color(palette.text_primary),
+        );
+        ui.add_sized(
+            [content_w, 28.0],
+            egui::TextEdit::singleline(&mut app.disk.kb_import_sha256)
+                .hint_text("0123456789abcdef..."),
+        );
+        if let Some(ref err) = app.disk.kb_import_error {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(err)
+                    .font(font_regular(11.0))
+                    .color(palette.danger),
+            );
+        }
+        ui.add_space(14.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let can_import = !app.disk.kb_import_path.trim().is_empty()
+                && app.disk.kb_import_sha256.trim().len() == 64;
+            if styled_btn(
+                ui,
+                tr(lang, "Проверить и применить", "Verify & install"),
+                156.0,
+                30.0,
+                if can_import {
+                    palette.accent
+                } else {
+                    palette.bg_elevated
+                },
+                if can_import {
+                    palette.accent
+                } else {
+                    palette.border
+                },
+                if can_import {
+                    Color32::WHITE
+                } else {
+                    palette.text_muted
+                },
+                11.5,
+                can_import,
+            )
+            .clicked()
+                && can_import
+            {
+                do_import = true;
+            }
+            ui.add_space(8.0);
+            if styled_btn(
+                ui,
+                tr(lang, "Отмена", "Cancel"),
+                90.0,
+                30.0,
+                palette.bg_elevated,
+                palette.border,
+                palette.text_primary,
+                11.5,
+                true,
+            )
+            .clicked()
+            {
+                close = true;
+            }
+        });
+    });
+
+    if do_browse {
+        app.disk.open_kb_import_dialog(lang);
+    }
+    if do_import {
+        let path_s = app.disk.kb_import_path.trim().to_string();
+        let sha_s = app.disk.kb_import_sha256.trim().to_string();
+        match std::fs::read(&path_s) {
+            Ok(bytes) => match install_verified_kb_overlay(&bytes, &sha_s) {
+                Ok((st, persist)) => {
+                    app.disk.local_inspect_cache.clear();
+                    app.disk.active_local_inspect = None;
+                    app.disk.kb_import_modal_open = false;
+                    app.disk.kb_import_error = None;
+                    let note = if persist == crate::storage::PersistStatus::MemoryOnlyNonNtfs {
+                        tr(
+                            lang,
+                            " (том не NTFS — только в памяти до закрытия)",
+                            " (non-NTFS volume — RAM-only until exit)",
+                        )
+                    } else {
+                        ""
+                    };
+                    app.push_toast(
+                        true,
+                        match lang {
+                            Language::Ru => format!(
+                                "Пакет базы знаний v{} установлен ({} хэш., {} имён){note}.",
+                                st.data_version, st.hash_count, st.file_count
+                            ),
+                            Language::En => format!(
+                                "KB overlay v{} installed ({} hashes, {} names){note}.",
+                                st.data_version, st.hash_count, st.file_count
+                            ),
+                        },
+                    );
+                }
+                Err(e) => app.disk.kb_import_error = Some(e),
+            },
+            Err(e) => {
+                app.disk.kb_import_error = Some(format!(
+                    "{}: {e}",
+                    tr(lang, "Не удалось прочитать файл", "Failed to read file")
+                ));
+            }
+        }
+    }
+    if close {
+        app.disk.kb_import_modal_open = false;
+        app.disk.kb_import_error = None;
+    }
 }
 
 fn render_multi_select_modal(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePalette) {
@@ -3284,9 +4108,8 @@ fn render_multi_select_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Th
     let lang = app.config.language;
     let size_unit = app.config.disk_settings.size_unit;
     let screen = ctx.screen_rect();
-    let win_w = (screen.width() - 56.0).clamp(340.0, 560.0);
-    let win_h = (screen.height() - 64.0).clamp(260.0, 440.0);
-    let content_w = (win_w - 32.0).max(260.0);
+    let (win_w, win_h) = fit_modal_size(screen, 560.0, 440.0, 300.0, 240.0);
+    let content_w = (win_w - 32.0).max(240.0);
 
     let mut is_open = true;
     let mut close_clicked = false;
@@ -3617,9 +4440,8 @@ fn render_snapshots_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Theme
     let lang = app.config.language;
     let size_unit = app.config.disk_settings.size_unit;
     let screen = ctx.screen_rect();
-    let win_w = (screen.width() - 56.0).clamp(360.0, 900.0);
-    let win_h = (screen.height() - 64.0).clamp(300.0, 600.0);
-    let content_w = (win_w - 32.0).max(280.0);
+    let (win_w, win_h) = fit_modal_size(screen, 900.0, 600.0, 300.0, 260.0);
+    let content_w = (win_w - 32.0).max(240.0);
 
     let mut is_open = true;
     let mut close_clicked = false;
@@ -3653,19 +4475,18 @@ fn render_snapshots_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Theme
         ui.set_width(content_w);
         ui.set_max_width(content_w);
 
-        let hint_g = layout_single_line_ellipsis(
-            ui.painter(),
-            tr(
-                lang,
-                "1) Сохраните текущий скан как «До» (в памяти или .zst).   2) После чистки или установки обновите скан — увидите изменения.",
-                "1) Capture current scan as 'Before' (RAM or .zst).   2) Re-scan later to see what grew, shrank, or disappeared.",
-            ),
-            font_regular(11.6),
-            palette.text_secondary,
-            content_w,
+        ui.add(
+            egui::Label::new(
+                RichText::new(tr(
+                    lang,
+                    "1) Сохраните текущий скан как «До» (в памяти или .zst).   2) После чистки или установки обновите скан — увидите изменения.",
+                    "1) Capture current scan as 'Before' (RAM or .zst).   2) Re-scan later to see what grew, shrank, or disappeared.",
+                ))
+                .font(font_regular(11.6))
+                .color(palette.text_secondary),
+            )
+            .wrap(),
         );
-        let (hr, _) = ui.allocate_exact_size(egui::vec2(content_w, hint_g.size().y), egui::Sense::hover());
-        ui.painter().galley(hr.min, hint_g, palette.text_secondary);
         ui.add_space(10.0);
 
         // Top action buttons (unified 30px height, 7px radius, 12.0 semibold)
@@ -4136,9 +4957,8 @@ fn render_duplicates_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Them
     let lang = app.config.language;
     let size_unit = app.config.disk_settings.size_unit;
     let screen = ctx.screen_rect();
-    let win_w = (screen.width() - 56.0).clamp(360.0, 900.0);
-    let win_h = (screen.height() - 64.0).clamp(300.0, 620.0);
-    let content_w = (win_w - 32.0).max(280.0);
+    let (win_w, win_h) = fit_modal_size(screen, 900.0, 620.0, 300.0, 260.0);
+    let content_w = (win_w - 32.0).max(240.0);
 
     let mut is_open = true;
     let mut close_clicked = false;
@@ -4171,9 +4991,28 @@ fn render_duplicates_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Them
         ui.set_width(content_w);
         ui.set_max_width(content_w);
 
-        // Top toolbar: Min-size pills left, Find/Stop button right (no stray Close button!)
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+        // Top toolbar: Min-size pills + Find/Stop button (wraps cleanly on narrow screens!)
+        let can_scan = app.disk.active_snapshot.is_some() && !app.disk.dup_deleting;
+        let (btn_lbl, btn_bg) = if app.disk.dup_scanning {
+            (tr(lang, "Стоп", "Stop"), palette.danger)
+        } else {
+            (tr(lang, "Найти дубликаты", "Find duplicates"), palette.accent)
+        };
+        let draw_dup_scan_btn = |ui: &mut egui::Ui| {
+            styled_btn(
+                ui,
+                btn_lbl,
+                148.0,
+                30.0,
+                if can_scan { btn_bg } else { palette.bg_elevated },
+                if can_scan { btn_bg } else { palette.border },
+                Color32::WHITE,
+                12.2,
+                can_scan,
+            )
+            .clicked()
+        };
+        let mut draw_dup_presets = |ui: &mut egui::Ui| {
             ui.label(
                 RichText::new(tr(lang, "Мин. размер:", "Min size:"))
                     .font(font_regular(12.0))
@@ -4191,30 +5030,27 @@ fn render_duplicates_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Them
                     app.disk.dup_min_size = sz;
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let can_scan = app.disk.active_snapshot.is_some() && !app.disk.dup_deleting;
-                let (btn_lbl, btn_bg) = if app.disk.dup_scanning {
-                    (tr(lang, "Стоп", "Stop"), palette.danger)
-                } else {
-                    (tr(lang, "Найти дубликаты", "Find duplicates"), palette.accent)
-                };
-                if styled_btn(
-                    ui,
-                    btn_lbl,
-                    148.0,
-                    30.0,
-                    if can_scan { btn_bg } else { palette.bg_elevated },
-                    if can_scan { btn_bg } else { palette.border },
-                    Color32::WHITE,
-                    12.2,
-                    can_scan,
-                )
-                .clicked()
-                {
+        };
+        if content_w < 620.0 {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.y = 6.0;
+                draw_dup_presets(ui);
+                if draw_dup_scan_btn(ui) {
                     act_scan = true;
                 }
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                draw_dup_presets(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if draw_dup_scan_btn(ui) {
+                        act_scan = true;
+                    }
+                });
+            });
+        }
 
         ui.add_space(10.0);
 
@@ -4854,6 +5690,324 @@ pub fn render_loupe_popup(
     }
 }
 
+fn signature_display(sig: &SignatureStatus, lang: Language, palette: ThemePalette) -> (String, Color32) {
+    match sig {
+        SignatureStatus::ValidWindowsCatalog {
+            signer,
+            catalog_name,
+        } => {
+            let who = signer.as_deref().unwrap_or("Microsoft");
+            let cat = catalog_name
+                .as_deref()
+                .map(|c| format!(" [{c}]"))
+                .unwrap_or_default();
+            (
+                match lang {
+                    Language::Ru => format!("Подпись: каталог Windows ✓ — {who}{cat}"),
+                    Language::En => format!("Signature: Windows Catalog ✓ — {who}{cat}"),
+                },
+                palette.success,
+            )
+        }
+        SignatureStatus::ValidEmbedded { signer } => {
+            let who = signer
+                .as_deref()
+                .map(|s| format!(" — {s}"))
+                .unwrap_or_default();
+            (
+                match lang {
+                    Language::Ru => format!("Подпись: встроенная ✓{who}"),
+                    Language::En => format!("Signature: embedded ✓{who}"),
+                },
+                palette.success,
+            )
+        }
+        SignatureStatus::Unsigned => (
+            tr(lang, "Подпись: отсутствует", "Signature: unsigned").to_string(),
+            palette.text_muted,
+        ),
+        SignatureStatus::InvalidOrUntrusted { code, signer } => {
+            let who = signer
+                .as_deref()
+                .map(|s| format!(" — {s}"))
+                .unwrap_or_default();
+            (
+                format!(
+                    "{} ({code}){who}",
+                    tr(lang, "Подпись: недействительна", "Signature: invalid")
+                ),
+                palette.danger,
+            )
+        }
+        SignatureStatus::NotApplicable => (String::new(), palette.text_muted),
+    }
+}
+
+/// Renders compact offline File Intelligence (basis, signature + catalog, PE metadata, masquerading,
+/// dual-use notes, SHA-256, and optional user-clicked external links) inside the left sidebar.
+pub fn render_sidebar_local_inspect_section(
+    app: &mut TrixApp,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    palette: ThemePalette,
+) {
+    let lang = app.config.language;
+    let selected_path = app
+        .disk
+        .selected_node
+        .and_then(|nid| app.disk.active_snapshot.as_ref().map(|s| s.node_path(nid)));
+    let Some(ref sel_path) = selected_path else {
+        return;
+    };
+
+    if app
+        .disk
+        .local_inspect_loading_path
+        .as_ref()
+        .is_some_and(|p| p.eq_ignore_ascii_case(sel_path))
+    {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "Офлайн-проверка подписи и метаданных...",
+                "Checking signature and metadata offline...",
+            ))
+            .font(font_regular(10.8))
+            .color(palette.text_muted),
+        );
+        return;
+    }
+
+    let Some(insp) = app
+        .disk
+        .active_local_inspect
+        .clone()
+        .filter(|i| i.path.eq_ignore_ascii_case(sel_path))
+    else {
+        return;
+    };
+    if insp.is_dir {
+        return;
+    }
+
+    let mut copy_hash: Option<String> = None;
+    let mut open_url: Option<String> = None;
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+
+    ui.add_space(8.0);
+    let sep_w = ui.available_width();
+    let (sr, _) = ui.allocate_exact_size(egui::vec2(sep_w, 1.0), egui::Sense::hover());
+    ui.painter().line_segment(
+        [sr.left_center(), sr.right_center()],
+        Stroke::new(1.0_f32, palette.border_subtle),
+    );
+    ui.add_space(6.0);
+
+    ui.label(
+        RichText::new(if let Some(ref k) = insp.kb {
+            format!(
+                "{}: {} ({})",
+                tr(lang, "Основа", "Basis"),
+                insp.identity_basis.label(lang),
+                k.source_label
+            )
+        } else {
+            format!(
+                "{}: {}",
+                tr(lang, "Основа", "Basis"),
+                insp.identity_basis.label(lang)
+            )
+        })
+        .font(font_semibold(10.6))
+        .color(palette.text_muted),
+    );
+
+    if let Some(ref hk) = insp.hash_kb {
+        let hk_purpose = match lang {
+            Language::Ru => hk.purpose_ru.as_str(),
+            Language::En => hk.purpose_en.as_str(),
+        };
+        ui.add_space(3.0);
+        ui.label(
+            RichText::new(format!("SHA-256 KB [{}]: {hk_purpose}", hk.source))
+                .font(font_regular(10.8))
+            .color(if hk.is_known_threat {
+                palette.danger
+            } else {
+                palette.accent_hover
+            }),
+        );
+    }
+
+    let (sig_s, sig_col) = signature_display(&insp.signature, lang, palette);
+    if !sig_s.is_empty() {
+        ui.add_space(3.0);
+        ui.label(RichText::new(sig_s).font(font_regular(10.8)).color(sig_col));
+    }
+
+    if let Some(ref pe) = insp.pe_meta {
+        let mut lines = Vec::new();
+        if let Some(ref d) = pe.description {
+            lines.push(d.clone());
+        }
+        if let Some(ref prod) = pe.product {
+            lines.push(format!("{}: {prod}", tr(lang, "Продукт", "Product")));
+        }
+        if let Some(ref orig) = pe.original_name {
+            lines.push(format!("OriginalFilename: {orig}"));
+        }
+        if let Some(ref c) = pe.company {
+            lines.push(format!("{}: {c}", tr(lang, "Издатель", "Publisher")));
+        }
+        if let Some(ref v) = pe.version {
+            lines.push(format!("{}: {v}", tr(lang, "Версия", "Version")));
+        }
+        if !lines.is_empty() {
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(lines.join("\n"))
+                    .font(font_regular(10.6))
+                    .color(palette.text_secondary),
+            );
+        }
+    }
+
+    ui.add_space(3.0);
+    ui.label(
+        RichText::new(if insp.is_in_system_dir {
+            tr(
+                lang,
+                "Расположение: системный каталог Windows",
+                "Location: Windows system directory",
+            )
+        } else {
+            tr(
+                lang,
+                "Расположение: вне системных каталогов Windows",
+                "Location: outside Windows system directories",
+            )
+        })
+        .font(font_regular(10.5))
+        .color(palette.text_muted),
+    );
+
+    if let Some(ref masq) = insp.masquerading_warning {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(masq)
+                .font(font_semibold(10.7))
+                .color(palette.warning),
+        );
+    }
+
+    if let Some(ref dual) = insp.dual_use_note {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(dual)
+                .font(font_regular(10.6))
+                .color(palette.warning),
+        );
+    }
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(&insp.verdict_summary)
+            .font(font_regular(10.6))
+            .color(palette.text_secondary),
+    );
+
+    if let Some(ref h) = insp.sha256 {
+        ui.add_space(5.0);
+        let short = if h.len() > 20 {
+            format!("SHA-256: {}…{}", &h[..10], &h[h.len() - 8..])
+        } else {
+            format!("SHA-256: {h}")
+        };
+        ui.label(
+            RichText::new(short)
+                .font(font_regular(10.2))
+                .color(palette.text_muted),
+        )
+        .on_hover_text(h);
+        ui.add_space(3.0);
+        if styled_btn(
+            ui,
+            tr(lang, "Копировать SHA-256", "Copy SHA-256"),
+            ui.available_width(),
+            24.0,
+            palette.bg_elevated,
+            palette.border,
+            palette.text_primary,
+            10.6,
+            true,
+        )
+        .clicked()
+        {
+            copy_hash = Some(h.clone());
+        }
+    } else if insp.sha256_skipped_large {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr(
+                lang,
+                "SHA-256 пропущен (>64 МБ) для скорости",
+                "SHA-256 skipped (>64 MB) for speed",
+            ))
+            .font(font_regular(10.2))
+            .color(palette.text_muted),
+        );
+    }
+
+    // Optional user-clicked browser links (never opened automatically)
+    let mut link_btns: Vec<(&str, &String)> = Vec::new();
+    if let Some(ref u) = insp.virustotal_url {
+        link_btns.push(("VirusTotal ↗", u));
+    }
+    if let Some(ref u) = insp.winbindex_url {
+        link_btns.push(("Winbindex ↗", u));
+    }
+    if let Some(ref u) = insp.lolbas_url {
+        link_btns.push(("LOLBAS ↗", u));
+    }
+    if let Some(ref u) = insp.malwarebazaar_url {
+        link_btns.push(("MalwareBazaar ↗", u));
+    }
+    if !link_btns.is_empty() {
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            for (lbl, url) in link_btns {
+                if styled_btn(
+                    ui,
+                    lbl,
+                    0.0,
+                    22.0,
+                    palette.bg_elevated,
+                    palette.border_subtle,
+                    palette.text_secondary,
+                    10.2,
+                    true,
+                )
+                .clicked()
+                {
+                    open_url = Some(url.clone());
+                }
+            }
+        });
+    }
+
+    if let Some(h) = copy_hash {
+        ctx.copy_text(h);
+        app.push_toast(
+            true,
+            tr(lang, "SHA-256 скопирован в буфер.", "SHA-256 copied to clipboard.").to_string(),
+        );
+    }
+    if let Some(u) = open_url {
+        let _ = open_https_url(&u);
+    }
+}
+
 /// Renders the pinned virus-check or web-lookup result card inside the left sidebar info panel.
 pub fn render_sidebar_lookup_panel(
     app: &mut TrixApp,
@@ -4870,6 +6024,7 @@ pub fn render_sidebar_lookup_panel(
     let mut do_cancel = false;
     let mut copy_hash: Option<String> = None;
     let mut open_url: Option<String> = None;
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 
     // Header row: title + close '×'
     ui.horizontal(|ui| {
@@ -4952,20 +6107,66 @@ pub fn render_sidebar_lookup_panel(
             do_cancel = true;
         }
     } else if let Some(ref res) = st.result {
-        let (dot_col, risk_lbl) = match res.risk {
-            RiskLevel::Safe => (palette.success, tr(lang, "Безопасно", "Safe")),
-            RiskLevel::Caution => (palette.warning, tr(lang, "Требует внимания", "Caution")),
-            RiskLevel::Danger => (palette.danger, tr(lang, "Высокий риск", "High risk")),
+        let ds_col = match res.deletion_safety {
+            DeletionSafety::SafeToDelete => palette.success,
+            DeletionSafety::Caution | DeletionSafety::NotRecommended => palette.warning,
+            DeletionSafety::Blocked => palette.danger,
         };
-        ui.horizontal(|ui| {
+        let cv_col = match res.cyber_verdict {
+            CyberVerdict::KnownLegitimate => palette.success,
+            CyberVerdict::NoThreatsFound => palette.accent_hover,
+            CyberVerdict::InsufficientData => palette.text_muted,
+            CyberVerdict::Suspicious => palette.warning,
+            CyberVerdict::KnownThreat => palette.danger,
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             let (d_r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-            icons::paint_risk_dot(ui.painter(), d_r.center(), dot_col);
-            ui.label(
-                RichText::new(risk_lbl)
-                    .font(font_semibold(11.5))
-                    .color(dot_col),
+            icons::paint_risk_dot(ui.painter(), d_r.center(), ds_col);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{}: {}",
+                        tr(lang, "Удаление", "Deletion"),
+                        res.deletion_safety.label(lang)
+                    ))
+                    .font(font_semibold(11.1))
+                    .color(ds_col),
+                )
+                .wrap(),
             );
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (d_r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+            icons::paint_risk_dot(ui.painter(), d_r.center(), cv_col);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{}: {}",
+                        tr(lang, "Безопасность", "Security"),
+                        res.cyber_verdict.label(lang)
+                    ))
+                    .font(font_semibold(11.1))
+                    .color(cv_col),
+                )
+                .wrap(),
+            );
+        });
+        ui.label(
+            RichText::new(format!(
+                "{}: {} • {}",
+                tr(lang, "Основа", "Basis"),
+                res.identity_basis.label(lang),
+                if res.is_in_system_dir {
+                    tr(lang, "системная папка", "system folder")
+                } else {
+                    tr(lang, "обычная папка", "non-system folder")
+                }
+            ))
+            .font(font_regular(10.4))
+            .color(palette.text_muted),
+        );
         ui.add_space(4.0);
         ui.label(
             RichText::new(&res.verdict_title)
@@ -4974,9 +6175,25 @@ pub fn render_sidebar_lookup_panel(
         );
         ui.label(
             RichText::new(&res.verdict_summary)
-                .font(font_regular(11.4))
+                .font(font_regular(11.2))
                 .color(palette.text_secondary),
         );
+        if let Some(ref masq) = res.masquerading_warning {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(masq)
+                    .font(font_semibold(10.8))
+                    .color(palette.warning),
+            );
+        }
+        if let Some(ref dual) = res.dual_use_note {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(dual)
+                    .font(font_regular(10.6))
+                    .color(palette.warning),
+            );
+        }
 
         // Web snippet (Wikipedia / DuckDuckGo)
         if let Some(ref sn) = res.web_snippet {
@@ -5018,13 +6235,13 @@ pub fn render_sidebar_lookup_panel(
             ui.label(RichText::new(lbl).font(font_semibold(11.2)).color(col));
         }
 
-        // CIRCL Hashlookup result
+        // CIRCL Hashlookup result (explicitly attributed CC-BY; informational, never proof of safety)
         if let Some(ref c) = res.circl {
             ui.add_space(4.0);
             let (txt, col) = if let Some(ref err) = c.error {
-                (format!("CIRCL: {err}"), palette.text_muted)
+                (format!("CIRCL (CC-BY): {err}"), palette.text_muted)
             } else if let Some(ref mal) = c.known_malicious {
-                (format!("CIRCL: опасен ({mal})"), palette.danger)
+                (format!("CIRCL (CC-BY): {} ({mal})", tr(lang, "угроза", "threat")), palette.danger)
             } else if c.found {
                 let mut parts = Vec::new();
                 if let Some(ref p) = c.product {
@@ -5039,50 +6256,49 @@ pub fn render_sidebar_lookup_panel(
                     parts.push(format!("{} {t}%", tr(lang, "доверие", "trust")));
                 }
                 let joined = if parts.is_empty() {
-                    tr(lang, "известный файл", "known file").to_string()
+                    tr(lang, "хэш есть в справочнике", "hash listed").to_string()
                 } else {
                     parts.join(" • ")
                 };
-                (format!("CIRCL: {joined}"), palette.success)
+                (
+                    format!(
+                        "CIRCL (CC-BY): {joined} ({})",
+                        tr(lang, "не гарантия безопасности", "not a safety guarantee")
+                    ),
+                    palette.text_secondary,
+                )
             } else {
                 (
-                    tr(lang, "CIRCL: хэш не найден в базе", "CIRCL: hash not in database")
-                        .to_string(),
+                    tr(
+                        lang,
+                        "CIRCL (CC-BY): хэш не найден",
+                        "CIRCL (CC-BY): hash not listed",
+                    )
+                    .to_string(),
                     palette.text_muted,
                 )
             };
-            ui.label(RichText::new(txt).font(font_regular(11.2)).color(col));
+            ui.label(RichText::new(txt).font(font_regular(10.8)).color(col));
         }
 
         // PE metadata & Digital signature
         if !res.is_dir {
-            let (sig_s, sig_col) = match &res.signature {
-                SignatureStatus::ValidTrusted => (
-                    tr(lang, "Подпись: доверенная ✓", "Signature: valid ✓").to_string(),
-                    palette.success,
-                ),
-                SignatureStatus::Unsigned => (
-                    tr(lang, "Подпись: отсутствует", "Signature: unsigned").to_string(),
-                    palette.warning,
-                ),
-                SignatureStatus::InvalidOrUntrusted(code) => (
-                    format!(
-                        "{} ({code})",
-                        tr(lang, "Подпись: недействительна", "Signature: invalid")
-                    ),
-                    palette.danger,
-                ),
-                SignatureStatus::NotApplicable => (String::new(), palette.text_muted),
-            };
+            let (sig_s, sig_col) = signature_display(&res.signature, lang, palette);
             if !sig_s.is_empty() {
                 ui.add_space(4.0);
-                ui.label(RichText::new(sig_s).font(font_regular(11.2)).color(sig_col));
+                ui.label(RichText::new(sig_s).font(font_regular(11.0)).color(sig_col));
             }
             if let Some(ref pe) = res.pe_meta {
                 ui.add_space(4.0);
                 let mut lines = Vec::new();
                 if let Some(ref d) = pe.description {
                     lines.push(d.clone());
+                }
+                if let Some(ref prod) = pe.product {
+                    lines.push(format!("{}: {prod}", tr(lang, "Продукт", "Product")));
+                }
+                if let Some(ref orig) = pe.original_name {
+                    lines.push(format!("OriginalFilename: {orig}"));
                 }
                 if let Some(ref c) = pe.company {
                     lines.push(format!("{}: {c}", tr(lang, "Издатель", "Publisher")));
@@ -5093,7 +6309,7 @@ pub fn render_sidebar_lookup_panel(
                 if !lines.is_empty() {
                     ui.label(
                         RichText::new(lines.join("\n"))
-                            .font(font_regular(11.0))
+                            .font(font_regular(10.8))
                             .color(palette.text_secondary),
                     );
                 }
@@ -5208,6 +6424,38 @@ pub fn render_sidebar_lookup_panel(
         .clicked()
         {
             open_url = Some(res.browser_search_url.clone());
+        }
+        let mut ext_links: Vec<(&str, &String)> = Vec::new();
+        if let Some(ref u) = res.winbindex_url {
+            ext_links.push(("Winbindex ↗", u));
+        }
+        if let Some(ref u) = res.lolbas_url {
+            ext_links.push(("LOLBAS ↗", u));
+        }
+        if let Some(ref u) = res.malwarebazaar_url {
+            ext_links.push(("MalwareBazaar ↗", u));
+        }
+        if !ext_links.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, url) in ext_links {
+                    if styled_btn(
+                        ui,
+                        lbl,
+                        0.0,
+                        22.0,
+                        palette.bg_elevated,
+                        palette.border_subtle,
+                        palette.text_secondary,
+                        10.2,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        open_url = Some(url.clone());
+                    }
+                }
+            });
         }
     }
 
@@ -5668,7 +6916,9 @@ fn render_context_menu(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePal
             CtxAction::ZoomOutMap => app.disk.navigate_up(app.config.reduced_motion),
             CtxAction::ToggleShowMap => {
                 app.config.disk_settings.show_treemap = !app.config.disk_settings.show_treemap;
-                let _ = app.config.save();
+                if let Err(err) = app.config.save() {
+                    app.push_toast(false, err);
+                }
             }
             CtxAction::ToggleAllocSize => {
                 app.disk.size_mode = if app.disk.size_mode == SizeMode::Physical {
@@ -5682,12 +6932,16 @@ fn render_context_menu(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePal
                 app.config.disk_settings.show_free_space_on_map =
                     !app.config.disk_settings.show_free_space_on_map;
                 app.disk.last_render_key = None;
-                let _ = app.config.save();
+                if let Err(err) = app.config.save() {
+                    app.push_toast(false, err);
+                }
             }
             CtxAction::ToggleLabels => {
                 app.config.disk_settings.show_map_labels = !app.config.disk_settings.show_map_labels;
                 app.disk.last_render_key = None;
-                let _ = app.config.save();
+                if let Err(err) = app.config.save() {
+                    app.push_toast(false, err);
+                }
             }
         }
         return;
@@ -5712,7 +6966,7 @@ fn render_delete_confirm_modal(app: &mut TrixApp, ctx: &egui::Context, palette: 
     let lang = app.config.language;
     let size_unit = app.config.disk_settings.size_unit;
     let screen = ctx.screen_rect();
-    let win_w = (screen.width() - 60.0).clamp(340.0, 500.0);
+    let (win_w, _) = fit_modal_size(screen, 500.0, 320.0, 280.0, 180.0);
 
     let mut confirm = false;
     let mut cancel = false;
@@ -5725,6 +6979,8 @@ fn render_delete_confirm_modal(app: &mut TrixApp, ctx: &egui::Context, palette: 
     egui::Window::new(title)
         .collapsible(false)
         .resizable(false)
+        .max_width(win_w)
+        .constrain_to(screen.shrink(12.0))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .fixed_size(egui::vec2(win_w, 0.0))
         .frame(
@@ -5742,6 +6998,7 @@ fn render_delete_confirm_modal(app: &mut TrixApp, ctx: &egui::Context, palette: 
                 .inner_margin(Margin::same(18)),
         )
         .show(ctx, |ui| {
+            ui.set_max_width((win_w - 36.0).max(220.0));
             ui.label(
                 RichText::new(format!(
                     "{}{}",
@@ -5842,8 +7099,7 @@ fn render_smart_uninstall_modal(app: &mut TrixApp, ctx: &egui::Context, palette:
     let lang = app.config.language;
     let size_unit = app.config.disk_settings.size_unit;
     let screen = ctx.screen_rect();
-    let win_w = (screen.width() - 64.0).clamp(440.0, 820.0);
-    let win_h = (screen.height() - 80.0).clamp(320.0, 620.0);
+    let (win_w, win_h) = fit_modal_size(screen, 820.0, 620.0, 300.0, 260.0);
 
     let mut close_req = false;
     let mut exec_req = false;
@@ -5861,6 +7117,8 @@ fn render_smart_uninstall_modal(app: &mut TrixApp, ctx: &egui::Context, palette:
     .open(&mut is_open)
     .collapsible(false)
     .resizable(false)
+    .max_width(win_w)
+    .constrain_to(screen.shrink(12.0))
     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
     .fixed_size(egui::vec2(win_w, win_h))
     .frame(

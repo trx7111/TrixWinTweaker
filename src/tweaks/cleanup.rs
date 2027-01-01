@@ -865,7 +865,7 @@ pub fn optimize_drive(letter: char) -> Result<String, String> {
     Ok(format!("Диск {target} оптимизирован"))
 }
 
-fn is_service_running(service_name: &str) -> bool {
+pub(crate) fn is_service_running(service_name: &str) -> bool {
     let Ok(out) = hidden_command("sc").args(["query", service_name]).output() else {
         return false;
     };
@@ -873,7 +873,7 @@ fn is_service_running(service_name: &str) -> bool {
     stdout.contains("RUNNING")
 }
 
-fn stop_service_and_wait(service_name: &str, timeout: Duration) -> bool {
+pub(crate) fn stop_service_and_wait(service_name: &str, timeout: Duration) -> bool {
     let _ = hidden_command("sc").args(["stop", service_name]).output();
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -885,7 +885,7 @@ fn stop_service_and_wait(service_name: &str, timeout: Duration) -> bool {
     !is_service_running(service_name)
 }
 
-fn start_service(service_name: &str) {
+pub(crate) fn start_service(service_name: &str) {
     let _ = hidden_command("sc").args(["start", service_name]).output();
 }
 
@@ -1004,7 +1004,7 @@ impl Tweak for FolderCleanupTweak {
             conflicts_with: &[],
             folder_path: self.primary_path(),
             safe_for_select_all: self.risk == RiskLevel::Safe,
-            min_preset: if self.risk == RiskLevel::Safe {
+            recommended_preset: if self.risk == RiskLevel::Safe {
                 CleanupPreset::Safe
             } else {
                 CleanupPreset::Aggressive
@@ -1131,22 +1131,41 @@ impl Tweak for FolderCleanupTweak {
     }
 
     fn inspect_items(&self) -> Vec<InspectItem> {
-        let mut entries = Vec::new();
+        let mut entries: Vec<(PathBuf, u64, bool)> = Vec::new();
         for path in &self.paths {
             if path.exists() {
-                entries.extend(scan_directory_entries_filtered(path, self.filter, true));
+                for (p, b) in scan_directory_entries_filtered(path, self.filter, false) {
+                    let locked = !is_file_deletable(&p);
+                    entries.push((p, b, locked));
+                }
             }
         }
         entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries.truncate(4_000);
 
         let mut out: Vec<InspectItem> = entries
             .into_iter()
-            .map(|(p, b)| file_inspect_item(&p, b, None))
+            .map(|(p, b, locked)| {
+                let note = if locked {
+                    Some("Занято процессом".to_string())
+                } else {
+                    None
+                };
+                let mut item = file_inspect_item(&p, b, note);
+                if locked {
+                    item.toggleable = false;
+                }
+                item
+            })
             .collect();
 
         if !self.cleanmgr_keys.is_empty() {
             let (com_bytes, _) = cleanmgr_com::get_space_used_many(self.cleanmgr_keys);
-            let dir_sum: u64 = out.iter().map(|i| i.bytes).sum();
+            let dir_sum: u64 = out
+                .iter()
+                .filter(|i| i.toggleable)
+                .map(|i| i.bytes)
+                .sum();
             if com_bytes > dir_sum {
                 out.push(InspectItem {
                     key: format!("com:{}", self.id),
@@ -1200,7 +1219,7 @@ impl Tweak for CleanmgrCleanupTweak {
             conflicts_with: &[],
             folder_path: self.folder_path.clone(),
             safe_for_select_all: self.risk == RiskLevel::Safe,
-            min_preset: if self.risk == RiskLevel::Safe {
+            recommended_preset: if self.risk == RiskLevel::Safe {
                 CleanupPreset::Safe
             } else {
                 CleanupPreset::Aggressive
@@ -1422,7 +1441,7 @@ impl Tweak for RecycleBinCleanupTweak {
             conflicts_with: &[],
             folder_path: Some(PathBuf::from("shell:RecycleBinFolder")),
             safe_for_select_all: false,
-            min_preset: CleanupPreset::Aggressive,
+            recommended_preset: CleanupPreset::Aggressive,
             hide_when_unavailable: false,
             reversible: false,
         }
@@ -1494,7 +1513,7 @@ impl Tweak for DnsFlushTweak {
             conflicts_with: &[],
             folder_path: None,
             safe_for_select_all: true,
-            min_preset: CleanupPreset::Safe,
+            recommended_preset: CleanupPreset::Safe,
             hide_when_unavailable: false,
             reversible: false,
         }
@@ -1564,6 +1583,10 @@ impl SystemLogsCleanupTweak {
             win.join("Debug"),
             win.join("Performance").join("WinSAT"),
             win.join("SoftwareDistribution").join("DataStore").join("Logs"),
+            win.join("System32").join("LogFiles").join("HTTPERR"),
+            win.join("System32").join("LogFiles").join("Firewall"),
+            win.join("System32").join("LogFiles").join("Srt"),
+            win.join("System32").join("LogFiles").join("Scm"),
         ];
         if let Some(local) = local_app_data() {
             recursive_dirs.push(local.join("Microsoft").join("CLR_v4.0"));
@@ -1673,7 +1696,7 @@ impl Tweak for SystemLogsCleanupTweak {
             conflicts_with: &[],
             folder_path: Some(windows_dir().join("Logs")),
             safe_for_select_all: true,
-            min_preset: CleanupPreset::Safe,
+            recommended_preset: CleanupPreset::Safe,
             hide_when_unavailable: false,
             reversible: false,
         }
@@ -1749,6 +1772,27 @@ impl Tweak for SystemLogsCleanupTweak {
 
 struct EventLogsCleanupTweak;
 
+impl EventLogsCleanupTweak {
+    fn logs_dir() -> PathBuf {
+        windows_dir().join("System32").join("winevt").join("Logs")
+    }
+
+    fn scan_evtx_entries() -> Vec<(PathBuf, u64)> {
+        let dir = Self::logs_dir();
+        if !dir.is_dir() {
+            return Vec::new();
+        }
+        scan_directory_entries_filtered(
+            &dir,
+            Some(FileFilter {
+                prefix: "",
+                suffix: ".evtx",
+            }),
+            false,
+        )
+    }
+}
+
 impl Tweak for EventLogsCleanupTweak {
     fn meta(&self) -> TweakMetadata {
         TweakMetadata {
@@ -1758,25 +1802,34 @@ impl Tweak for EventLogsCleanupTweak {
             category: TweakCategory::Cleanup,
             section: CleanupSection::System,
             risk: RiskLevel::Caution,
-            description: "Очищает накопленные системные журналы событий Windows (Приложение, Система, Установка и др.) через встроенную утилиту wevtutil.",
-            description_en: "Clears accumulated Windows Event Viewer logs (Application, System, Setup, etc.) via built-in wevtutil.",
+            description: "Очищает накопленные системные журналы событий Windows (.evtx в System32\\winevt\\Logs: Приложение, Система, Установка и др.) через встроенную утилиту wevtutil.",
+            description_en: "Clears accumulated Windows Event Viewer logs (.evtx in System32\\winevt\\Logs: Application, System, Setup, etc.) via built-in wevtutil.",
             warning: Some("После очистки исчезнет история прошлых ошибок в «Просмотре событий» — может усложнить диагностику, если на ПК есть сбои."),
             warning_en: Some("Removes past diagnostic history from Event Viewer, which may make troubleshooting recent issues harder."),
             requires: &[],
             conflicts_with: &[],
-            folder_path: None,
+            folder_path: Some(Self::logs_dir()),
             safe_for_select_all: false,
-            min_preset: CleanupPreset::Aggressive,
+            recommended_preset: CleanupPreset::Aggressive,
             hide_when_unavailable: false,
             reversible: false,
         }
     }
 
     fn check_status(&self) -> TweakStatus {
-        TweakStatus::SystemAction("EventLogs")
+        let entries = Self::scan_evtx_entries();
+        if entries.is_empty() {
+            return TweakStatus::SystemAction("EventLogs");
+        }
+        let bytes: u64 = entries.iter().map(|(_, b)| *b).sum();
+        TweakStatus::Cleanable {
+            bytes,
+            files: entries.len(),
+        }
     }
 
     fn apply(&self) -> Result<ApplyReport, String> {
+        let before_bytes: u64 = Self::scan_evtx_entries().iter().map(|(_, b)| *b).sum();
         let list_out = hidden_command("wevtutil.exe")
             .arg("el")
             .output()
@@ -1793,11 +1846,16 @@ impl Tweak for EventLogsCleanupTweak {
                 }
             }
         }
+        let after_bytes: u64 = Self::scan_evtx_entries().iter().map(|(_, b)| *b).sum();
+        let freed_bytes = before_bytes.saturating_sub(after_bytes);
         Ok(ApplyReport {
             tweak_id: "cleanup_event_logs",
             tweak_name: "Журналы событий Windows (Event Viewer)",
-            message: format!("очищено журналов: {cleared}"),
-            freed_bytes: 0,
+            message: format!(
+                "очищено журналов: {cleared}, освобождено {}",
+                format_bytes(freed_bytes)
+            ),
+            freed_bytes,
             skipped_files: 0,
             success: true,
         })
@@ -1808,15 +1866,278 @@ impl Tweak for EventLogsCleanupTweak {
     }
 
     fn inspect_items(&self) -> Vec<InspectItem> {
-        vec![InspectItem {
-            key: "sys:event_logs".to_string(),
-            category: "Журналы событий".to_string(),
-            title: "wevtutil.exe cl <channel>".to_string(),
-            subtitle: "Очистка всех журналов событий Windows (Приложение, Система, Установка и др.)".to_string(),
-            bytes: 0,
-            note: Some("Команда Windows".to_string()),
-            toggleable: false,
-        }]
+        let mut entries = Self::scan_evtx_entries();
+        if entries.is_empty() {
+            return vec![InspectItem {
+                key: "sys:event_logs".to_string(),
+                category: "Журналы событий".to_string(),
+                title: "wevtutil.exe cl <channel>".to_string(),
+                subtitle: "Очистка всех журналов событий Windows (Приложение, Система, Установка и др.)".to_string(),
+                bytes: 0,
+                note: Some("Команда Windows".to_string()),
+                toggleable: false,
+            }];
+        }
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries
+            .into_iter()
+            .map(|(p, b)| {
+                let mut item = file_inspect_item(&p, b, Some("wevtutil".to_string()));
+                item.category = "Журналы событий".to_string();
+                item.toggleable = false;
+                item
+            })
+            .collect()
+    }
+}
+
+/// Safely cleans ONLY Windows FontCache `*.dat` files by temporarily pausing and
+/// restarting the `FontCache` service (just like `wuauserv` for Windows Update).
+struct FontCacheCleanupTweak;
+
+impl FontCacheCleanupTweak {
+    fn cache_dir() -> PathBuf {
+        windows_dir()
+            .join("ServiceProfiles")
+            .join("LocalService")
+            .join("AppData")
+            .join("Local")
+            .join("FontCache")
+    }
+
+    fn filter() -> FileFilter {
+        FileFilter {
+            prefix: "",
+            suffix: ".dat",
+        }
+    }
+}
+
+impl Tweak for FontCacheCleanupTweak {
+    fn meta(&self) -> TweakMetadata {
+        TweakMetadata {
+            id: "cleanup_windows_font_cache",
+            name: "Кэш шрифтов Windows (FontCache)",
+            name_en: "Windows Font Cache (FontCache)",
+            category: TweakCategory::Cleanup,
+            section: CleanupSection::System,
+            risk: RiskLevel::Safe,
+            description: "Очищает файлы кэша шрифтов (*.dat) в ServiceProfiles\\LocalService\\AppData\\Local\\FontCache. Перед удалением служба FontCache временно останавливается и сразу запускается обратно.",
+            description_en: "Cleans Windows Font Cache (*.dat) in ServiceProfiles\\LocalService\\AppData\\Local\\FontCache. Temporarily pauses and restarts the FontCache service during cleanup.",
+            warning: Some("Безопасно. Windows автоматически пересоберёт кэш шрифтов при следующем запуске программ."),
+            warning_en: Some("Safe. Windows automatically rebuilds the font cache on demand."),
+            requires: &[],
+            conflicts_with: &[],
+            folder_path: Some(Self::cache_dir()),
+            safe_for_select_all: true,
+            recommended_preset: CleanupPreset::Standard,
+            hide_when_unavailable: true,
+            reversible: false,
+        }
+    }
+
+    fn check_status(&self) -> TweakStatus {
+        let dir = Self::cache_dir();
+        if !dir.is_dir() {
+            return TweakStatus::Unavailable("Папка не найдена".to_string());
+        }
+        let (bytes, files) = scan_directory_raw(&dir, Some(Self::filter()));
+        TweakStatus::Cleanable { bytes, files }
+    }
+
+    fn apply(&self) -> Result<ApplyReport, String> {
+        self.apply_with_exclusions(&HashSet::new())
+    }
+
+    fn apply_with_exclusions(&self, excluded: &HashSet<String>) -> Result<ApplyReport, String> {
+        let dir = Self::cache_dir();
+        if !dir.is_dir() {
+            return Err("Папка FontCache не найдена".to_string());
+        }
+        let svc_was_running = is_service_running("FontCache");
+        if svc_was_running {
+            let _ = stop_service_and_wait("FontCache", Duration::from_secs(4));
+        }
+        let (freed, deleted, skipped) =
+            clean_directory_contents_with_exclusions(&dir, Some(Self::filter()), excluded);
+        let mut scheduled_reboot = 0usize;
+        if skipped > 0 {
+            let (_, cnt) = schedule_locked_files_on_reboot(std::slice::from_ref(&dir), excluded);
+            scheduled_reboot = cnt;
+        }
+        if svc_was_running {
+            start_service("FontCache");
+        }
+        let mut msg = format!("удалено {} ф., освобождено {}", deleted, format_bytes(freed));
+        if scheduled_reboot > 0 {
+            msg.push_str(&format!(" (на перезагрузку: {scheduled_reboot})"));
+        } else if skipped > 0 {
+            msg.push_str(&format!(" (пропущено занятых: {skipped})"));
+        }
+        Ok(ApplyReport {
+            tweak_id: "cleanup_windows_font_cache",
+            tweak_name: "Кэш шрифтов Windows (FontCache)",
+            message: msg,
+            freed_bytes: freed,
+            skipped_files: skipped,
+            success: true,
+        })
+    }
+
+    fn inspect_items(&self) -> Vec<InspectItem> {
+        let dir = Self::cache_dir();
+        if !dir.is_dir() {
+            return Vec::new();
+        }
+        let mut entries = scan_directory_entries_filtered(&dir, Some(Self::filter()), false);
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries
+            .into_iter()
+            .map(|(p, b)| {
+                let mut item = file_inspect_item(&p, b, Some("FontCache".to_string()));
+                item.category = "Windows FontCache".to_string();
+                item
+            })
+            .collect()
+    }
+
+    fn revert(&self) -> Result<ApplyReport, String> {
+        Err("Windows пересоздаёт кэш шрифтов автоматически.".to_string())
+    }
+}
+
+/// Strictly targets ONLY orphaned temporary `MSI*.tmp-*` folders and `*.tmp` files
+/// inside `C:\Windows\Installer`. NEVER touches active `.msi`, `.msp`, `.mst`,
+/// `{GUID}` icon/cache dirs, or `$PatchCache$`.
+struct InstallerTempCleanupTweak;
+
+pub(crate) fn collect_installer_temp_files(installer_dir: &Path) -> (Vec<(PathBuf, u64)>, Vec<PathBuf>) {
+    let mut files = Vec::new();
+    let mut temp_dirs = Vec::new();
+    if !installer_dir.is_dir() || is_reparse_or_symlink(installer_dir) {
+        return (files, temp_dirs);
+    }
+    let Ok(entries) = fs::read_dir(installer_dir) else {
+        return (files, temp_dirs);
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if is_reparse_or_symlink(&p) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if ft.is_dir() {
+            // ONLY orphaned Windows Installer scratch folders like `MSI260C.tmp-` or `MSI67C0.tmp-0`
+            if name.starts_with("msi") && name.contains(".tmp") {
+                temp_dirs.push(p.clone());
+                for (fp, len) in scan_directory_entries_filtered(&p, None, true) {
+                    files.push((fp, len));
+                }
+            }
+        } else if ft.is_file() && name.ends_with(".tmp") && is_file_deletable(&p) {
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            files.push((p, len));
+        }
+    }
+    (files, temp_dirs)
+}
+
+impl Tweak for InstallerTempCleanupTweak {
+    fn meta(&self) -> TweakMetadata {
+        TweakMetadata {
+            id: "cleanup_windows_installer_tmp",
+            name: "Временные папки Windows Installer (MSI*.tmp)",
+            name_en: "Windows Installer Temp Folders (MSI*.tmp)",
+            category: TweakCategory::Cleanup,
+            section: CleanupSection::System,
+            risk: RiskLevel::Safe,
+            description: "Удаляет только зависшие временные папки MSI*.tmp-* и файлы *.tmp внутри C:\\Windows\\Installer, оставшиеся после прерванных установок. Рабочие пакеты .msi/.msp и папки программ строго защищены.",
+            description_en: "Removes ONLY orphaned MSI*.tmp-* scratch folders and *.tmp files inside C:\\Windows\\Installer left by aborted setups. Active .msi/.msp packages and product folders are strictly untouched.",
+            warning: Some("Безопасно. Активные установочные пакеты Windows (.msi, .msp, $PatchCache$, {GUID}) не затрагиваются."),
+            warning_en: Some("Safe. Active Windows Installer databases (.msi, .msp, $PatchCache$, {GUID}) are strictly preserved."),
+            requires: &[],
+            conflicts_with: &[],
+            folder_path: Some(windows_dir().join("Installer")),
+            safe_for_select_all: true,
+            recommended_preset: CleanupPreset::Standard,
+            hide_when_unavailable: true,
+            reversible: false,
+        }
+    }
+
+    fn check_status(&self) -> TweakStatus {
+        let dir = windows_dir().join("Installer");
+        if !dir.is_dir() {
+            return TweakStatus::Unavailable("Папка не найдена".to_string());
+        }
+        let (files, _) = collect_installer_temp_files(&dir);
+        if files.is_empty() {
+            return TweakStatus::Unavailable("Чисто".to_string());
+        }
+        let bytes: u64 = files.iter().map(|(_, b)| *b).sum();
+        TweakStatus::Cleanable {
+            bytes,
+            files: files.len(),
+        }
+    }
+
+    fn apply(&self) -> Result<ApplyReport, String> {
+        self.apply_with_exclusions(&HashSet::new())
+    }
+
+    fn apply_with_exclusions(&self, excluded: &HashSet<String>) -> Result<ApplyReport, String> {
+        let dir = windows_dir().join("Installer");
+        let (files, temp_dirs) = collect_installer_temp_files(&dir);
+        let mut freed = 0u64;
+        let mut deleted = 0usize;
+        let mut skipped = 0usize;
+        for (p, len) in files {
+            if !excluded.is_empty() && excluded.contains(&path_exclusion_key(&p)) {
+                continue;
+            }
+            match remove_file_clearing_readonly(&p) {
+                Ok(()) => {
+                    freed = freed.saturating_add(len);
+                    deleted += 1;
+                }
+                Err(_) => skipped += 1,
+            }
+        }
+        for td in temp_dirs {
+            if !any_excluded_under_dirs(std::slice::from_ref(&td), excluded) {
+                let _ = fs::remove_dir_all(&td);
+            }
+        }
+        let mut msg = format!("удалено {} ф., освобождено {}", deleted, format_bytes(freed));
+        if skipped > 0 {
+            msg.push_str(&format!(" (пропущено занятых: {skipped})"));
+        }
+        Ok(ApplyReport {
+            tweak_id: "cleanup_windows_installer_tmp",
+            tweak_name: "Временные папки Windows Installer (MSI*.tmp)",
+            message: msg,
+            freed_bytes: freed,
+            skipped_files: skipped,
+            success: true,
+        })
+    }
+
+    fn inspect_items(&self) -> Vec<InspectItem> {
+        let dir = windows_dir().join("Installer");
+        let (mut files, _) = collect_installer_temp_files(&dir);
+        files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        files.truncate(4_000);
+        files
+            .into_iter()
+            .map(|(p, b)| file_inspect_item(&p, b, None))
+            .collect()
+    }
+
+    fn revert(&self) -> Result<ApplyReport, String> {
+        Err("Временные папки установщика нельзя восстановить.".to_string())
     }
 }
 
@@ -1839,7 +2160,7 @@ impl Tweak for RestorePointsCleanupTweak {
             conflicts_with: &[],
             folder_path: None,
             safe_for_select_all: false,
-            min_preset: CleanupPreset::Aggressive,
+            recommended_preset: CleanupPreset::Aggressive,
             hide_when_unavailable: false,
             reversible: false,
         }
@@ -1951,7 +2272,7 @@ impl Tweak for EnableTrimTweak {
             conflicts_with: &[],
             folder_path: None,
             safe_for_select_all: false,
-            min_preset: CleanupPreset::Safe,
+            recommended_preset: CleanupPreset::Safe,
             hide_when_unavailable: false,
             reversible: true,
         }
@@ -2066,15 +2387,21 @@ pub fn cleanup_tweaks() -> Vec<Arc<dyn Tweak>> {
     if let Some(ref l) = local {
         nvidia_cache_paths.push(l.join("NVIDIA").join("DXCache"));
         nvidia_cache_paths.push(l.join("NVIDIA").join("GLCache"));
+        nvidia_cache_paths.push(l.join("NVIDIA").join("OptixCache"));
         nvidia_cache_paths.push(l.join("NVIDIA Corporation").join("NV_Cache"));
+    }
+    if let Some(ref r) = roaming {
+        nvidia_cache_paths.push(r.join("NVIDIA").join("ComputeCache"));
     }
     if let Some(up) = user_profile() {
         let local_low = up.join("AppData").join("LocalLow").join("NVIDIA");
         nvidia_cache_paths.push(local_low.join("DXCache"));
         nvidia_cache_paths.push(local_low.join("GLCache"));
+        nvidia_cache_paths.push(local_low.join("OptixCache"));
         nvidia_cache_paths.push(local_low.join("PerDriverVersion").join("DXCache"));
         nvidia_cache_paths.push(local_low.join("PerDriverVersion").join("GLCache"));
     }
+    nvidia_cache_paths.push(pdata.join("NVIDIA Corporation").join("NV_Cache"));
     let nvidia_backup_paths = vec![
         sys_drive_root.join("NVIDIA"),
         pf.join("NVIDIA Corporation").join("Installer2"),
@@ -2340,6 +2667,8 @@ pub fn cleanup_tweaks() -> Vec<Arc<dyn Tweak>> {
             stop_service: None,
         }),
         Arc::new(SystemLogsCleanupTweak),
+        Arc::new(FontCacheCleanupTweak),
+        Arc::new(InstallerTempCleanupTweak),
         Arc::new(FolderCleanupTweak {
             id: "cleanup_live_kernel_reports",
             name: "Дампы и отчёты ядра",
@@ -2728,6 +3057,43 @@ Shadow Copy Volume: \\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy2
         assert_eq!(skipped, 0);
         assert!(keep.exists(), "excluded file must remain on disk");
         assert!(!drop_me.exists(), "non-excluded file should be removed");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installer_temp_collector_only_picks_msi_tmp_and_protects_msi_packages() {
+        let root = make_temp_test_dir("trix_installer_tmp_test");
+        let orphan_dir = root.join("MSI260C.tmp-");
+        let guid_dir = root.join("{551A9F27-882C-44DB-8431-CDFC72308CBE}");
+        let patch_cache = root.join("$PatchCache$");
+        fs::create_dir_all(&orphan_dir).unwrap();
+        fs::create_dir_all(&guid_dir).unwrap();
+        fs::create_dir_all(&patch_cache).unwrap();
+
+        let orphan_file = orphan_dir.join("setup.cab");
+        let root_tmp = root.join("abort.tmp");
+        let real_msi = root.join("123abc.msi");
+        let real_msp = root.join("456def.msp");
+        let guid_ico = guid_dir.join("app.ico");
+        let patch_file = patch_cache.join("baseline.bin");
+
+        fs::write(&orphan_file, vec![1u8; 400]).unwrap();
+        fs::write(&root_tmp, vec![2u8; 100]).unwrap();
+        fs::write(&real_msi, vec![3u8; 900]).unwrap();
+        fs::write(&real_msp, vec![4u8; 800]).unwrap();
+        fs::write(&guid_ico, vec![5u8; 200]).unwrap();
+        fs::write(&patch_file, vec![6u8; 700]).unwrap();
+
+        let (files, dirs) = collect_installer_temp_files(&root);
+        let paths: HashSet<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
+        assert!(paths.contains(&orphan_file));
+        assert!(paths.contains(&root_tmp));
+        assert!(!paths.contains(&real_msi));
+        assert!(!paths.contains(&real_msp));
+        assert!(!paths.contains(&guid_ico));
+        assert!(!paths.contains(&patch_file));
+        assert_eq!(dirs, vec![orphan_dir]);
 
         let _ = fs::remove_dir_all(&root);
     }

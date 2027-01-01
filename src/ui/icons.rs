@@ -378,6 +378,63 @@ pub fn paint_risk_dot(painter: &Painter, center: Pos2, color: Color32) {
     painter.circle_filled(center, 3.5_f32, color);
 }
 
+/// Crisp stacked-cylinder database icon for the Cleanup Databases modal button.
+pub fn paint_database_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let hw = size * 0.38;
+    let hh = size * 0.42;
+    let stroke = Stroke::new(1.35_f32, color);
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26);
+
+    // Top oval cap (approximated as crisp rounded pill)
+    let top_rect = Rect::from_min_max(
+        Pos2::new(center.x - hw, center.y - hh),
+        Pos2::new(center.x + hw, center.y - hh * 0.38),
+    );
+    painter.rect_filled(top_rect, CornerRadius::same(4), fill);
+    painter.rect_stroke(top_rect, CornerRadius::same(4), stroke, StrokeKind::Inside);
+
+    // Left and right vertical cylinder walls
+    painter.line_segment(
+        [
+            Pos2::new(center.x - hw, center.y - hh * 0.68),
+            Pos2::new(center.x - hw, center.y + hh * 0.78),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x + hw, center.y - hh * 0.68),
+            Pos2::new(center.x + hw, center.y + hh * 0.78),
+        ],
+        stroke,
+    );
+
+    // Middle & bottom curved bands
+    for y_off in [center.y + hh * 0.08, center.y + hh * 0.78] {
+        painter.line_segment(
+            [
+                Pos2::new(center.x - hw, y_off),
+                Pos2::new(center.x - hw * 0.45, y_off + 1.5),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(center.x - hw * 0.45, y_off + 1.5),
+                Pos2::new(center.x + hw * 0.45, y_off + 1.5),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(center.x + hw * 0.45, y_off + 1.5),
+                Pos2::new(center.x + hw, y_off),
+            ],
+            stroke,
+        );
+    }
+}
+
 /// Crisp collapse/expand chevron (`open` = down, closed = right).
 pub fn paint_chevron(painter: &Painter, center: Pos2, open: bool, color: Color32) {
     let stroke = Stroke::new(1.5_f32, color);
@@ -394,6 +451,64 @@ pub fn paint_chevron(painter: &Painter, center: Pos2, open: bool, color: Color32
         painter.line_segment([p1, p2], stroke);
         painter.line_segment([p2, p3], stroke);
     }
+}
+
+/// Sleek FluentCleaner-style capsule pill toggle switch (`on_t` and `hov_t` in `[0.0, 1.0]`).
+pub fn paint_toggle_switch(
+    painter: &Painter,
+    rect: Rect,
+    enabled: bool,
+    on_t: f32,
+    hov_t: f32,
+    palette: ThemePalette,
+) {
+    let t = on_t.clamp(0.0, 1.0);
+    let h = rect.height().max(12.0);
+    let r = CornerRadius::same((h * 0.5).round() as u8);
+
+    let off_track = if enabled {
+        lerp_color(palette.bg_elevated, palette.bg_row_hover, hov_t * 0.7)
+    } else {
+        palette.bg_canvas
+    };
+    let on_track = if enabled {
+        lerp_color(palette.accent, palette.accent_hover, hov_t * 0.35)
+    } else {
+        lerp_color(palette.bg_elevated, palette.accent, 0.45)
+    };
+    let track_fill = lerp_color(off_track, on_track, t);
+    let stroke_col = lerp_color(
+        if enabled {
+            lerp_color(palette.border, palette.accent_hover, hov_t * 0.5)
+        } else {
+            palette.border_subtle
+        },
+        if enabled {
+            palette.accent_hover
+        } else {
+            palette.border
+        },
+        t,
+    );
+
+    painter.rect_filled(rect, r, track_fill);
+    painter.rect_stroke(rect, r, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
+
+    let knob_r = h * 0.34;
+    let pad_x = h * 0.5;
+    let min_x = rect.left() + pad_x;
+    let max_x = rect.right() - pad_x;
+    let knob_cx = min_x + (max_x - min_x) * t;
+    let knob_center = Pos2::new(knob_cx, rect.center().y);
+
+    let knob_off = if enabled {
+        lerp_color(palette.text_secondary, palette.text_primary, hov_t * 0.5)
+    } else {
+        palette.text_muted
+    };
+    let knob_on = palette.accent_fg();
+    let knob_col = lerp_color(knob_off, knob_on, t);
+    painter.circle_filled(knob_center, knob_r, knob_col);
 }
 
 /// Smooth rounded square checkbox with crisp white vector checkmark.
@@ -458,4 +573,62 @@ pub fn paint_checkbox_colored(
         painter.rect_filled(rect, radius, fill);
         painter.rect_stroke(rect, radius, Stroke::new(1.4_f32, border), StrokeKind::Inside);
     }
+}
+
+/// Minimal vector trash-can icon used for deleting downloaded databases.
+pub fn paint_trash_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size * 0.44;
+    let stroke = Stroke::new(1.35_f32, color);
+    // Lid bar
+    painter.line_segment(
+        [
+            Pos2::new(center.x - s * 1.05, center.y - s * 0.62),
+            Pos2::new(center.x + s * 1.05, center.y - s * 0.62),
+        ],
+        stroke,
+    );
+    // Lid handle
+    painter.line_segment(
+        [
+            Pos2::new(center.x - s * 0.36, center.y - s * 0.96),
+            Pos2::new(center.x + s * 0.36, center.y - s * 0.96),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x - s * 0.36, center.y - s * 0.96),
+            Pos2::new(center.x - s * 0.36, center.y - s * 0.62),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x + s * 0.36, center.y - s * 0.96),
+            Pos2::new(center.x + s * 0.36, center.y - s * 0.62),
+        ],
+        stroke,
+    );
+    // Body trapezoid
+    let body = Rect::from_min_max(
+        Pos2::new(center.x - s * 0.72, center.y - s * 0.42),
+        Pos2::new(center.x + s * 0.72, center.y + s * 0.95),
+    );
+    painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
+    // Inner slats
+    let slat = Stroke::new(1.1_f32, color);
+    painter.line_segment(
+        [
+            Pos2::new(center.x - s * 0.25, center.y - s * 0.10),
+            Pos2::new(center.x - s * 0.25, center.y + s * 0.62),
+        ],
+        slat,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x + s * 0.25, center.y - s * 0.10),
+            Pos2::new(center.x + s * 0.25, center.y + s * 0.62),
+        ],
+        slat,
+    );
 }

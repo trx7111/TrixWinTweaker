@@ -557,7 +557,7 @@ impl Tweak for BrokenShortcutsTweak {
             conflicts_with: &[],
             folder_path: None,
             safe_for_select_all: false,
-            min_preset: CleanupPreset::Aggressive,
+            recommended_preset: CleanupPreset::Standard,
             hide_when_unavailable: false,
             reversible: false,
         }

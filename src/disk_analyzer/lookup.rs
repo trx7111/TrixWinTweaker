@@ -5,11 +5,17 @@ use std::sync::atomic::Ordering;
 
 use serde_json::Value;
 
-use crate::disk_analyzer::file_kb::{combine_risk, lookup_file_knowledge};
+use crate::disk_analyzer::file_kb::{
+    combine_risk, detect_path_masquerading, is_windows_system_directory, lookup_file_knowledge,
+    lookup_hash_knowledge, CyberVerdict, DeletionSafety, FileKnowledge, IdentityBasis, KbHashEntry,
+};
 use crate::disk_analyzer::model::extract_ext_lower;
 use crate::disk_analyzer::safety::classify_path_safety;
 use crate::i18n::{tr, Language};
 use crate::tweaks::RiskLevel;
+
+/// Maximum file size for automatic offline SHA-256 computation when selecting a file in Disk Analyzer.
+pub const AUTO_INSPECT_MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LookupKind {
@@ -26,12 +32,78 @@ pub struct PeMeta {
     pub original_name: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignatureStatus {
-    ValidTrusted,
+    ValidEmbedded {
+        signer: Option<String>,
+    },
+    ValidWindowsCatalog {
+        signer: Option<String>,
+        catalog_name: Option<String>,
+    },
     Unsigned,
-    InvalidOrUntrusted(String),
+    InvalidOrUntrusted {
+        code: String,
+        signer: Option<String>,
+    },
     NotApplicable,
+}
+
+impl SignatureStatus {
+    pub fn is_valid(&self) -> bool {
+        matches!(
+            self,
+            SignatureStatus::ValidEmbedded { .. } | SignatureStatus::ValidWindowsCatalog { .. }
+        )
+    }
+
+    pub fn is_windows_catalog(&self) -> bool {
+        matches!(self, SignatureStatus::ValidWindowsCatalog { .. })
+    }
+
+    pub fn is_invalid(&self) -> bool {
+        matches!(self, SignatureStatus::InvalidOrUntrusted { .. })
+    }
+
+    pub fn signer(&self) -> Option<&str> {
+        match self {
+            SignatureStatus::ValidEmbedded { signer }
+            | SignatureStatus::ValidWindowsCatalog { signer, .. }
+            | SignatureStatus::InvalidOrUntrusted { signer, .. } => signer.as_deref(),
+            SignatureStatus::Unsigned | SignatureStatus::NotApplicable => None,
+        }
+    }
+}
+
+/// Complete offline identity & risk inspection snapshot for a selected file (zero network calls).
+#[derive(Debug, Clone)]
+pub struct LocalFileInspection {
+    #[allow(dead_code)]
+    pub path: String,
+    #[allow(dead_code)]
+    pub name: String,
+    #[allow(dead_code)]
+    pub ext_lower: String,
+    #[allow(dead_code)]
+    pub size_bytes: u64,
+    pub is_dir: bool,
+    pub sha256: Option<String>,
+    pub sha256_skipped_large: bool,
+    pub is_in_system_dir: bool,
+    pub signature: SignatureStatus,
+    pub pe_meta: Option<PeMeta>,
+    pub kb: Option<FileKnowledge>,
+    pub hash_kb: Option<KbHashEntry>,
+    pub masquerading_warning: Option<String>,
+    pub dual_use_note: Option<String>,
+    pub deletion_safety: DeletionSafety,
+    pub cyber_verdict: CyberVerdict,
+    pub identity_basis: IdentityBasis,
+    pub verdict_summary: String,
+    pub winbindex_url: Option<String>,
+    pub lolbas_url: Option<String>,
+    pub malwarebazaar_url: Option<String>,
+    pub virustotal_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +142,12 @@ pub struct LookupResult {
     pub target_path: String,
     pub is_dir: bool,
     pub risk: RiskLevel,
+    pub deletion_safety: DeletionSafety,
+    pub cyber_verdict: CyberVerdict,
+    pub identity_basis: IdentityBasis,
+    pub is_in_system_dir: bool,
+    pub masquerading_warning: Option<String>,
+    pub dual_use_note: Option<String>,
     pub verdict_title: String,
     pub verdict_summary: String,
     pub sha256: Option<String>,
@@ -82,6 +160,9 @@ pub struct LookupResult {
     pub web_snippet: Option<WebSnippet>,
     pub web_error: Option<String>,
     pub virustotal_url: Option<String>,
+    pub winbindex_url: Option<String>,
+    pub lolbas_url: Option<String>,
+    pub malwarebazaar_url: Option<String>,
     pub browser_search_url: String,
 }
 
@@ -304,10 +385,346 @@ pub fn compute_file_sha256(_path: &Path, _cancel: &AtomicBool) -> Result<String,
     Err("SHA-256 via bcrypt.dll is Windows-only".to_string())
 }
 
-/// Checks Authenticode digital signature using `wintrust.dll` (cache-only, zero network calls).
+/// Checks if a file extension normally carries Authenticode or Windows Catalog signatures.
+pub fn is_signable_binary_ext(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        "exe"
+            | "dll"
+            | "sys"
+            | "ocx"
+            | "msi"
+            | "msp"
+            | "cab"
+            | "cat"
+            | "ps1"
+            | "scr"
+            | "cpl"
+            | "drv"
+            | "efi"
+            | "com"
+            | "ax"
+            | "acm"
+            | "mun"
+    )
+}
+
+pub fn is_script_or_binary_ext(ext_lower: &str) -> bool {
+    is_signable_binary_ext(ext_lower)
+        || matches!(ext_lower, "bat" | "cmd" | "vbs" | "js" | "wsf" | "hta")
+}
+
+/// Extracts the simple display name (CN) of the Authenticode signer from an embedded PE signature
+/// or a detached Windows `.cat` catalog file using `crypt32.dll`.
+#[cfg(target_os = "windows")]
+fn extract_authenticode_signer_cn(path: &Path) -> Option<String> {
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CryptoApiBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CryptAlgId {
+        psz_obj_id: *mut u8,
+        parameters: CryptoApiBlob,
+    }
+
+    #[repr(C)]
+    struct CmsgSignerInfo {
+        dw_version: u32,
+        issuer: CryptoApiBlob,
+        serial_number: CryptoApiBlob,
+        hash_algorithm: CryptAlgId,
+        hash_encryption_algorithm: CryptAlgId,
+        encrypted_hash: CryptoApiBlob,
+        auth_attrs: CryptoApiBlob,
+        unauth_attrs: CryptoApiBlob,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        dw_low: u32,
+        dw_high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CryptBitBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+        c_unused_bits: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CertPublicKeyInfo {
+        algorithm: CryptAlgId,
+        public_key: CryptBitBlob,
+    }
+
+    #[repr(C)]
+    struct CertInfo {
+        dw_version: u32,
+        serial_number: CryptoApiBlob,
+        signature_algorithm: CryptAlgId,
+        issuer: CryptoApiBlob,
+        not_before: FileTime,
+        not_after: FileTime,
+        subject: CryptoApiBlob,
+        subject_public_key_info: CertPublicKeyInfo,
+        issuer_unique_id: CryptBitBlob,
+        subject_unique_id: CryptBitBlob,
+        c_extension: u32,
+        rg_extension: *mut c_void,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptQueryObject(
+            dw_object_type: u32,
+            pv_object: *const c_void,
+            dw_expected_content_type_flags: u32,
+            dw_expected_format_type_flags: u32,
+            dw_flags: u32,
+            pdw_msg_and_cert_encoding_type: *mut u32,
+            pdw_content_type: *mut u32,
+            pdw_format_type: *mut u32,
+            ph_cert_store: *mut *mut c_void,
+            ph_msg: *mut *mut c_void,
+            ppv_context: *mut *mut c_void,
+        ) -> i32;
+        fn CryptMsgGetParam(
+            h_crypt_msg: *mut c_void,
+            dw_param_type: u32,
+            dw_index: u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+        fn CertFindCertificateInStore(
+            h_cert_store: *mut c_void,
+            dw_cert_encoding_type: u32,
+            dw_find_flags: u32,
+            dw_find_type: u32,
+            pv_find_para: *const c_void,
+            p_prev_cert_context: *const c_void,
+        ) -> *mut c_void;
+        fn CertGetNameStringW(
+            p_cert_context: *const c_void,
+            dw_type: u32,
+            dw_flags: u32,
+            pv_type_para: *const c_void,
+            psz_name_string: *mut u16,
+            cch_name_string: u32,
+        ) -> u32;
+        fn CertFreeCertificateContext(p_cert_context: *const c_void) -> i32;
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+        fn CryptMsgClose(h_crypt_msg: *mut c_void) -> i32;
+    }
+
+    const CERT_QUERY_OBJECT_FILE: u32 = 1;
+    const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED: u32 = 1 << 8;
+    const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED: u32 = 1 << 10;
+    const CERT_QUERY_FORMAT_FLAG_BINARY: u32 = 1 << 1;
+    const CMSG_SIGNER_INFO_PARAM: u32 = 6;
+    const X509_ASN_ENCODING: u32 = 0x0000_0001;
+    const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000;
+    const CERT_FIND_SUBJECT_CERT: u32 = 0x000B_0000;
+    const CERT_NAME_SIMPLE_DISPLAY_TYPE: u32 = 4;
+
+    let path_w = wide_nul(&path.to_string_lossy());
+    let mut encoding = 0u32;
+    let mut content_type = 0u32;
+    let mut format_type = 0u32;
+    let mut h_store: *mut c_void = core::ptr::null_mut();
+    let mut h_msg: *mut c_void = core::ptr::null_mut();
+
+    let ok = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            path_w.as_ptr() as *const c_void,
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED | CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            &mut encoding,
+            &mut content_type,
+            &mut format_type,
+            &mut h_store,
+            &mut h_msg,
+            core::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || h_store.is_null() || h_msg.is_null() {
+        unsafe {
+            if !h_store.is_null() {
+                CertCloseStore(h_store, 0);
+            }
+            if !h_msg.is_null() {
+                CryptMsgClose(h_msg);
+            }
+        }
+        return None;
+    }
+
+    struct Guards(*mut c_void, *mut c_void, *mut c_void);
+    impl Drop for Guards {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.2.is_null() {
+                    CertFreeCertificateContext(self.2);
+                }
+                if !self.0.is_null() {
+                    CertCloseStore(self.0, 0);
+                }
+                if !self.1.is_null() {
+                    CryptMsgClose(self.1);
+                }
+            }
+        }
+    }
+    let mut guards = Guards(h_store, h_msg, core::ptr::null_mut());
+
+    let mut signer_len = 0u32;
+    if unsafe {
+        CryptMsgGetParam(
+            h_msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            core::ptr::null_mut(),
+            &mut signer_len,
+        )
+    } == 0
+        || signer_len == 0
+        || signer_len > 256 * 1024
+    {
+        return None;
+    }
+    let mut signer_buf = vec![0u8; signer_len as usize];
+    if unsafe {
+        CryptMsgGetParam(
+            h_msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            signer_buf.as_mut_ptr() as *mut c_void,
+            &mut signer_len,
+        )
+    } == 0
+    {
+        return None;
+    }
+    if signer_buf.len() < core::mem::size_of::<CmsgSignerInfo>() {
+        return None;
+    }
+
+    let signer_info = unsafe { &*(signer_buf.as_ptr() as *const CmsgSignerInfo) };
+    let zero_blob = CryptoApiBlob {
+        cb_data: 0,
+        pb_data: core::ptr::null_mut(),
+    };
+    let zero_alg = CryptAlgId {
+        psz_obj_id: core::ptr::null_mut(),
+        parameters: zero_blob,
+    };
+    let zero_bit = CryptBitBlob {
+        cb_data: 0,
+        pb_data: core::ptr::null_mut(),
+        c_unused_bits: 0,
+    };
+    let cert_info = CertInfo {
+        dw_version: 0,
+        serial_number: signer_info.serial_number,
+        signature_algorithm: zero_alg,
+        issuer: signer_info.issuer,
+        not_before: FileTime {
+            dw_low: 0,
+            dw_high: 0,
+        },
+        not_after: FileTime {
+            dw_low: 0,
+            dw_high: 0,
+        },
+        subject: zero_blob,
+        subject_public_key_info: CertPublicKeyInfo {
+            algorithm: zero_alg,
+            public_key: zero_bit,
+        },
+        issuer_unique_id: zero_bit,
+        subject_unique_id: zero_bit,
+        c_extension: 0,
+        rg_extension: core::ptr::null_mut(),
+    };
+
+    let cert_ctx = unsafe {
+        CertFindCertificateInStore(
+            h_store,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            0,
+            CERT_FIND_SUBJECT_CERT,
+            &cert_info as *const CertInfo as *const c_void,
+            core::ptr::null(),
+        )
+    };
+    if cert_ctx.is_null() {
+        return None;
+    }
+    guards.2 = cert_ctx;
+
+    let need = unsafe {
+        CertGetNameStringW(
+            cert_ctx,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if need <= 1 || need > 1024 {
+        return None;
+    }
+    let mut name_buf = vec![0u16; need as usize];
+    let got = unsafe {
+        CertGetNameStringW(
+            cert_ctx,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            core::ptr::null(),
+            name_buf.as_mut_ptr(),
+            need,
+        )
+    };
+    if got <= 1 {
+        return None;
+    }
+    let name = String::from_utf16_lossy(&name_buf[..(got as usize).saturating_sub(1)])
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Verifies Authenticode signature via `wintrust.dll` — checking BOTH embedded PE signatures
+/// AND detached Windows `.cat` catalog signatures (strictly offline, cache-only).
 #[cfg(target_os = "windows")]
 pub fn verify_authenticode_signature(path: &Path) -> SignatureStatus {
     use core::ffi::c_void;
+
+    let ext_low = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    if !is_signable_binary_ext(&ext_low) {
+        return SignatureStatus::NotApplicable;
+    }
 
     #[repr(C)]
     struct Guid {
@@ -326,6 +743,26 @@ pub fn verify_authenticode_signature(path: &Path) -> SignatureStatus {
     }
 
     #[repr(C)]
+    struct WinTrustCatalogInfo {
+        cb_struct: u32,
+        dw_catalog_version: u32,
+        pcwsz_catalog_file_path: *const u16,
+        pcwsz_member_tag: *const u16,
+        pcwsz_member_file_path: *const u16,
+        h_member_file: *mut c_void,
+        pb_calculated_file_hash: *mut u8,
+        cb_calculated_file_hash: u32,
+        pc_catalog_context: *mut c_void,
+        h_cat_admin: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct CatalogInfo {
+        cb_struct: u32,
+        wsz_catalog_file: [u16; 260],
+    }
+
+    #[repr(C)]
     struct WinTrustData {
         cb_struct: u32,
         p_policy_callback_data: *mut c_void,
@@ -333,7 +770,7 @@ pub fn verify_authenticode_signature(path: &Path) -> SignatureStatus {
         dw_ui_choice: u32,
         fdw_revocation_checks: u32,
         dw_union_choice: u32,
-        p_file: *mut WinTrustFileInfo,
+        p_union: *mut c_void,
         dw_state_action: u32,
         h_wvt_state_data: *mut c_void,
         pwsz_url_reference: *const u16,
@@ -349,6 +786,52 @@ pub fn verify_authenticode_signature(path: &Path) -> SignatureStatus {
             pg_action_id: *const Guid,
             p_wvt_data: *mut WinTrustData,
         ) -> i32;
+        fn CryptCATAdminAcquireContext2(
+            ph_cat_admin: *mut *mut c_void,
+            pg_subsystem: *const Guid,
+            pwsz_hash_algorithm: *const u16,
+            p_strong_hash_policy: *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+        fn CryptCATAdminCalcHashFromFileHandle2(
+            h_cat_admin: *mut c_void,
+            h_file: *mut c_void,
+            pcb_hash: *mut u32,
+            pb_hash: *mut u8,
+            dw_flags: u32,
+        ) -> i32;
+        fn CryptCATAdminEnumCatalogFromHash(
+            h_cat_admin: *mut c_void,
+            pb_hash: *const u8,
+            cb_hash: u32,
+            dw_flags: u32,
+            ph_prev_cat_info: *mut *mut c_void,
+        ) -> *mut c_void;
+        fn CryptCATCatalogInfoFromContext(
+            h_cat_info: *mut c_void,
+            ps_cat_info: *mut CatalogInfo,
+            dw_flags: u32,
+        ) -> i32;
+        fn CryptCATAdminReleaseCatalogContext(
+            h_cat_admin: *mut c_void,
+            h_cat_info: *mut c_void,
+            dw_flags: u32,
+        ) -> i32;
+        fn CryptCATAdminReleaseContext(h_cat_admin: *mut c_void, dw_flags: u32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
     const ACTION_GENERIC_VERIFY_V2: Guid = Guid {
@@ -357,14 +840,26 @@ pub fn verify_authenticode_signature(path: &Path) -> SignatureStatus {
         data3: 0x11D0,
         data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
     };
+    const DRIVER_ACTION_VERIFY: Guid = Guid {
+        data1: 0xF750_E6C3,
+        data2: 0x38EE,
+        data3: 0x11D1,
+        data4: [0x85, 0xE5, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+    };
     const WTD_UI_NONE: u32 = 2;
     const WTD_REVOKE_NONE: u32 = 0;
     const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_CHOICE_CATALOG: u32 = 2;
     const WTD_STATEACTION_VERIFY: u32 = 1;
     const WTD_STATEACTION_CLOSE: u32 = 2;
     const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x1000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_ALL: u32 = 0x0000_0007;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: isize = -1;
 
-    let path_w = wide_nul(&path.to_string_lossy());
+    let path_str = path.to_string_lossy();
+    let path_w = wide_nul(&path_str);
     let mut file_info = WinTrustFileInfo {
         cb_struct: core::mem::size_of::<WinTrustFileInfo>() as u32,
         pcwsz_file_path: path_w.as_ptr(),
@@ -378,7 +873,7 @@ pub fn verify_authenticode_signature(path: &Path) -> SignatureStatus {
         dw_ui_choice: WTD_UI_NONE,
         fdw_revocation_checks: WTD_REVOKE_NONE,
         dw_union_choice: WTD_CHOICE_FILE,
-        p_file: &mut file_info,
+        p_union: (&mut file_info as *mut WinTrustFileInfo).cast::<c_void>(),
         dw_state_action: WTD_STATEACTION_VERIFY,
         h_wvt_state_data: core::ptr::null_mut(),
         pwsz_url_reference: core::ptr::null(),
@@ -387,18 +882,220 @@ pub fn verify_authenticode_signature(path: &Path) -> SignatureStatus {
         p_signature_settings: core::ptr::null_mut(),
     };
 
-    let code = unsafe { WinVerifyTrust(core::ptr::null_mut(), &ACTION_GENERIC_VERIFY_V2, &mut data) } as u32;
+    let code =
+        unsafe { WinVerifyTrust(core::ptr::null_mut(), &ACTION_GENERIC_VERIFY_V2, &mut data) }
+            as u32;
     data.dw_state_action = WTD_STATEACTION_CLOSE;
     unsafe {
         let _ = WinVerifyTrust(core::ptr::null_mut(), &ACTION_GENERIC_VERIFY_V2, &mut data);
     }
 
     match code {
-        0 => SignatureStatus::ValidTrusted,
-        0x800B_0100 | 0x800B_0003 => SignatureStatus::Unsigned,
-        0x800B_0001 | 0x800B_0002 => SignatureStatus::NotApplicable,
-        other => SignatureStatus::InvalidOrUntrusted(format!("0x{other:08X}")),
+        0 => {
+            return SignatureStatus::ValidEmbedded {
+                signer: extract_authenticode_signer_cn(path),
+            };
+        }
+        0x800B_0100 | 0x800B_0003 => {
+            // File has no embedded signature — check detached Windows `.cat` security catalogs
+        }
+        0x800B_0001 | 0x800B_0002 => return SignatureStatus::NotApplicable,
+        other => {
+            return SignatureStatus::InvalidOrUntrusted {
+                code: format!("0x{other:08X}"),
+                signer: extract_authenticode_signer_cn(path),
+            };
+        }
     }
+
+    // Check Windows Catalog (.cat) via SHA256 first, then SHA1 fallback for legacy catalogs
+    let h_file = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_ALL,
+            core::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            core::ptr::null_mut(),
+        )
+    };
+    if h_file.is_null() || h_file as isize == INVALID_HANDLE_VALUE {
+        return SignatureStatus::Unsigned;
+    }
+
+    struct FileHandleGuard(*mut c_void);
+    impl Drop for FileHandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    let _fh = FileHandleGuard(h_file);
+
+    for alg_opt in [Some("SHA256"), None] {
+        let alg_w = alg_opt.map(wide_nul);
+        let alg_ptr = alg_w
+            .as_ref()
+            .map(|v| v.as_ptr())
+            .unwrap_or(core::ptr::null());
+        let mut h_cat_admin: *mut c_void = core::ptr::null_mut();
+        if unsafe {
+            CryptCATAdminAcquireContext2(
+                &mut h_cat_admin,
+                &DRIVER_ACTION_VERIFY,
+                alg_ptr,
+                core::ptr::null(),
+                0,
+            )
+        } == 0
+            || h_cat_admin.is_null()
+        {
+            continue;
+        }
+
+        struct CatAdminGuard(*mut c_void);
+        impl Drop for CatAdminGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    CryptCATAdminReleaseContext(self.0, 0);
+                }
+            }
+        }
+        let _admin_guard = CatAdminGuard(h_cat_admin);
+
+        let mut hash_len = 0u32;
+        unsafe {
+            let _ = CryptCATAdminCalcHashFromFileHandle2(
+                h_cat_admin,
+                h_file,
+                &mut hash_len,
+                core::ptr::null_mut(),
+                0,
+            );
+        }
+        if hash_len == 0 || hash_len > 256 {
+            continue;
+        }
+        let mut hash_buf = vec![0u8; hash_len as usize];
+        if unsafe {
+            CryptCATAdminCalcHashFromFileHandle2(
+                h_cat_admin,
+                h_file,
+                &mut hash_len,
+                hash_buf.as_mut_ptr(),
+                0,
+            )
+        } == 0
+        {
+            continue;
+        }
+        hash_buf.truncate(hash_len as usize);
+
+        let mut member_hex = String::with_capacity(hash_buf.len() * 2);
+        for b in &hash_buf {
+            member_hex.push_str(&format!("{b:02X}"));
+        }
+        let member_tag_w = wide_nul(&member_hex);
+
+        let mut prev_ctx: *mut c_void = core::ptr::null_mut();
+        for _ in 0..8 {
+            let h_cat_info = unsafe {
+                CryptCATAdminEnumCatalogFromHash(
+                    h_cat_admin,
+                    hash_buf.as_ptr(),
+                    hash_buf.len() as u32,
+                    0,
+                    &mut prev_ctx,
+                )
+            };
+            if h_cat_info.is_null() {
+                break;
+            }
+            prev_ctx = h_cat_info;
+
+            let mut cat_info = CatalogInfo {
+                cb_struct: core::mem::size_of::<CatalogInfo>() as u32,
+                wsz_catalog_file: [0u16; 260],
+            };
+            if unsafe { CryptCATCatalogInfoFromContext(h_cat_info, &mut cat_info, 0) } == 0 {
+                continue;
+            }
+            let nul_pos = cat_info
+                .wsz_catalog_file
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(cat_info.wsz_catalog_file.len());
+            let cat_path_s = String::from_utf16_lossy(&cat_info.wsz_catalog_file[..nul_pos]);
+            let cat_path_w = wide_nul(&cat_path_s);
+
+            let mut wtc = WinTrustCatalogInfo {
+                cb_struct: core::mem::size_of::<WinTrustCatalogInfo>() as u32,
+                dw_catalog_version: 0,
+                pcwsz_catalog_file_path: cat_path_w.as_ptr(),
+                pcwsz_member_tag: member_tag_w.as_ptr(),
+                pcwsz_member_file_path: path_w.as_ptr(),
+                h_member_file: h_file,
+                pb_calculated_file_hash: hash_buf.as_mut_ptr(),
+                cb_calculated_file_hash: hash_buf.len() as u32,
+                pc_catalog_context: core::ptr::null_mut(),
+                h_cat_admin,
+            };
+            let mut cat_data = WinTrustData {
+                cb_struct: core::mem::size_of::<WinTrustData>() as u32,
+                p_policy_callback_data: core::ptr::null_mut(),
+                p_sip_client_data: core::ptr::null_mut(),
+                dw_ui_choice: WTD_UI_NONE,
+                fdw_revocation_checks: WTD_REVOKE_NONE,
+                dw_union_choice: WTD_CHOICE_CATALOG,
+                p_union: (&mut wtc as *mut WinTrustCatalogInfo).cast::<c_void>(),
+                dw_state_action: WTD_STATEACTION_VERIFY,
+                h_wvt_state_data: core::ptr::null_mut(),
+                pwsz_url_reference: core::ptr::null(),
+                dw_prov_flags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+                dw_ui_context: 0,
+                p_signature_settings: core::ptr::null_mut(),
+            };
+            let cat_code = unsafe {
+                WinVerifyTrust(
+                    core::ptr::null_mut(),
+                    &ACTION_GENERIC_VERIFY_V2,
+                    &mut cat_data,
+                )
+            } as u32;
+            cat_data.dw_state_action = WTD_STATEACTION_CLOSE;
+            unsafe {
+                let _ = WinVerifyTrust(
+                    core::ptr::null_mut(),
+                    &ACTION_GENERIC_VERIFY_V2,
+                    &mut cat_data,
+                );
+            }
+            if cat_code == 0 {
+                let cat_path = Path::new(&cat_path_s);
+                let signer = extract_authenticode_signer_cn(cat_path);
+                let catalog_name = cat_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string());
+                unsafe {
+                    CryptCATAdminReleaseCatalogContext(h_cat_admin, h_cat_info, 0);
+                }
+                return SignatureStatus::ValidWindowsCatalog {
+                    signer,
+                    catalog_name,
+                };
+            }
+        }
+        if !prev_ctx.is_null() {
+            unsafe {
+                CryptCATAdminReleaseCatalogContext(h_cat_admin, prev_ctx, 0);
+            }
+        }
+    }
+
+    SignatureStatus::Unsigned
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1109,6 +1806,366 @@ fn build_browser_url(name: &str, is_dir: bool, ext_lower: &str) -> String {
     format!("https://duckduckgo.com/?q={}", url_encode(&q))
 }
 
+fn is_microsoft_signer(signer: Option<&str>) -> bool {
+    let Some(s) = signer else {
+        return false;
+    };
+    let low = s.to_lowercase();
+    low.contains("microsoft windows") || low.contains("microsoft corporation")
+}
+
+/// Computes the primary basis of file identification (hash + metadata always outrank bare filenames).
+pub fn compute_identity_basis(
+    has_hash_kb: bool,
+    signature: &SignatureStatus,
+    pe_meta: Option<&PeMeta>,
+    kb: Option<&FileKnowledge>,
+) -> IdentityBasis {
+    if has_hash_kb {
+        return IdentityBasis::HashAndMetadata;
+    }
+    if signature.is_windows_catalog() {
+        return IdentityBasis::CatalogAndMetadata;
+    }
+    if signature.is_valid() {
+        return IdentityBasis::SignatureAndMetadata;
+    }
+    if pe_meta.is_some() {
+        return IdentityBasis::PeMetadataOnly;
+    }
+    if let Some(k) = kb {
+        if k.exact_match {
+            return IdentityBasis::KbNameOrPattern;
+        }
+        return IdentityBasis::ExtensionOnly;
+    }
+    IdentityBasis::Unknown
+}
+
+/// Honest cybersecurity verdict synthesis enforcing Stage 5 truth invariants:
+/// 1. Unknown files are NEVER marked as threats or suspicious merely for being unknown/unsigned.
+/// 2. CIRCL Hashlookup hits alone NEVER yield `KnownLegitimate`.
+/// 3. Valid third-party signatures alone explicitly warn that signature != safety guarantee.
+/// 4. Invalid signatures or system binary path masquerading yield `Suspicious`.
+/// 5. Defender threats, CIRCL malicious flags, or local threat-hash hits yield `KnownThreat`.
+pub fn synthesize_cyber_verdict(
+    signature: &SignatureStatus,
+    is_in_system_dir: bool,
+    masquerading_warning: Option<&str>,
+    hash_kb: Option<&KbHashEntry>,
+    defender: Option<&DefenderVerdict>,
+    circl: Option<&CirclHashInfo>,
+    lang: Language,
+) -> (CyberVerdict, String, String) {
+    let def_threat = matches!(defender, Some(DefenderVerdict::ThreatDetected(_)));
+    let def_clean = matches!(defender, Some(DefenderVerdict::Clean));
+    let circl_mal = circl.is_some_and(|c| c.known_malicious.is_some());
+    let circl_hit = circl.is_some_and(|c| c.found && c.known_malicious.is_none());
+    let kb_threat = hash_kb.is_some_and(|h| h.is_known_threat);
+    let kb_legit = hash_kb.is_some_and(|h| h.is_known_legitimate && !h.is_known_threat);
+
+    if def_threat || circl_mal || kb_threat {
+        return (
+            CyberVerdict::KnownThreat,
+            tr(lang, "Известная угроза!", "Known threat detected!").to_string(),
+            tr(
+                lang,
+                "Windows Defender, база CIRCL или локальная хэш-база отметили этот файл как опасный.",
+                "Windows Defender, CIRCL, or the local hash KB flagged this file as malicious.",
+            )
+            .to_string(),
+        );
+    }
+
+    if signature.is_invalid() {
+        return (
+            CyberVerdict::Suspicious,
+            tr(lang, "Подпись нарушена или не доверена", "Invalid or untrusted signature")
+                .to_string(),
+            tr(
+                lang,
+                "Цифровая подпись файла недействительна, изменена или выдана недоверенным центром. Проверьте хэш вручную.",
+                "The digital signature is invalid, tampered, or untrusted. Inspect the SHA-256 manually.",
+            )
+            .to_string(),
+        );
+    }
+
+    if let Some(masq) = masquerading_warning {
+        return (
+            CyberVerdict::Suspicious,
+            tr(lang, "Подозрительное расположение файла", "Suspicious file location").to_string(),
+            masq.to_string(),
+        );
+    }
+
+    if kb_legit {
+        return (
+            CyberVerdict::KnownLegitimate,
+            tr(lang, "Известный легитимный файл", "Known legitimate file").to_string(),
+            tr(
+                lang,
+                "SHA-256 совпал с доверенной записью проверенной базы знаний; признаков подделки подписи нет.",
+                "SHA-256 matched a trusted entry in the verified knowledge base with no signature anomalies.",
+            )
+            .to_string(),
+        );
+    }
+
+    if is_in_system_dir
+        && (signature.is_windows_catalog()
+            || (signature.is_valid() && is_microsoft_signer(signature.signer())))
+    {
+        let signer_lbl = signature.signer().unwrap_or("Microsoft");
+        let summary = if signature.is_windows_catalog() {
+            match lang {
+                Language::Ru => format!(
+                    "Подтверждён официальным каталогом Windows ({signer_lbl}) в системной папке. Учитывайте: одна только подпись не гарантирует невозможность злоупотребления инструментом."
+                ),
+                Language::En => format!(
+                    "Verified via official Windows Catalog ({signer_lbl}) inside a system directory. Note: a signature alone never prevents dual-use abuse."
+                ),
+            }
+        } else {
+            match lang {
+                Language::Ru => format!(
+                    "Встроенная подпись {signer_lbl} подтверждена в системной папке Windows."
+                ),
+                Language::En => format!(
+                    "Embedded signature by {signer_lbl} verified inside a Windows system directory."
+                ),
+            }
+        };
+        return (
+            CyberVerdict::KnownLegitimate,
+            tr(lang, "Легитимный системный файл", "Legitimate Windows file").to_string(),
+            summary,
+        );
+    }
+
+    if def_clean {
+        let mut notes: Vec<String> = vec![tr(
+            lang,
+            "Локальный Windows Defender не обнаружил угроз.",
+            "Local Windows Defender found no threats.",
+        )
+        .to_string()];
+        if circl_hit {
+            notes.push(
+                tr(
+                    lang,
+                    "Хэш найден в справочнике CIRCL (CC-BY) — это справочные данные, а не гарантия безопасности.",
+                    "Hash matched CIRCL Hashlookup (CC-BY) — informational only, not a guarantee of safety.",
+                )
+                .to_string(),
+            );
+        }
+        if signature.is_valid() {
+            let signer = signature.signer().unwrap_or("—");
+            notes.push(match lang {
+                Language::Ru => format!(
+                    "Цифровая подпись подтверждает издателя ({signer}), но сама по себе не гарантирует безопасность."
+                ),
+                Language::En => format!(
+                    "Digital signature confirms publisher ({signer}), but alone does not guarantee safety."
+                ),
+            });
+        }
+        return (
+            CyberVerdict::NoThreatsFound,
+            tr(lang, "Угроз не обнаружено", "No threats found").to_string(),
+            notes.join(" "),
+        );
+    }
+
+    // No Defender scan yet, not verified OS binary, not local threat/legit hash hit -> honest InsufficientData
+    let mut parts = Vec::new();
+    if let SignatureStatus::ValidEmbedded { signer }
+    | SignatureStatus::ValidWindowsCatalog { signer, .. } = signature
+    {
+        let s = signer.as_deref().unwrap_or("—");
+        parts.push(match lang {
+            Language::Ru => format!(
+                "Действительная подпись ({s}), но сама по себе подпись не гарантирует безопасность."
+            ),
+            Language::En => format!(
+                "Valid signature ({s}), though a valid signature alone does not guarantee safety."
+            ),
+        });
+    } else if matches!(signature, SignatureStatus::Unsigned) {
+        parts.push(
+            tr(
+                lang,
+                "Цифровая подпись отсутствует — это НЕ означает, что файл опасен.",
+                "File is unsigned — this does NOT mean it is malicious.",
+            )
+            .to_string(),
+        );
+    } else {
+        parts.push(
+            tr(
+                lang,
+                "Недостаточно данных о файле — отсутствие в базе НЕ означает, что это вирус.",
+                "Not enough data — absence from the database does NOT mean the file is a virus.",
+            )
+            .to_string(),
+        );
+    }
+    if circl_hit {
+        parts.push(
+            tr(
+                lang,
+                "Совпадение в CIRCL (CC-BY) носит справочный характер и не заменяет проверку.",
+                "A CIRCL (CC-BY) match is informational only and does not replace a security scan.",
+            )
+            .to_string(),
+        );
+    }
+
+    (
+        CyberVerdict::InsufficientData,
+        tr(lang, "Недостаточно данных", "Insufficient data").to_string(),
+        parts.join(" "),
+    )
+}
+
+/// Fast 100% offline inspection for a selected file (SHA-256, PE info, embedded + `.cat` signature,
+/// local KB, masquerading checks, split `DeletionSafety` & `CyberVerdict`). Zero network calls.
+pub fn inspect_local_file_offline(
+    name: String,
+    path_str: String,
+    size_bytes: u64,
+    is_dir: bool,
+    lang: Language,
+    cancel: &AtomicBool,
+) -> LocalFileInspection {
+    let path = PathBuf::from(&path_str);
+    let name_low = name.trim().trim_end_matches('\\').to_lowercase();
+    let ext_lower = if is_dir {
+        String::new()
+    } else {
+        extract_ext_lower(&name)
+    };
+    let is_in_system_dir = is_windows_system_directory(&path_str);
+    let safety = classify_path_safety(&path_str);
+
+    let (pe_meta, signature, sha256, sha256_skipped_large) = if is_dir {
+        (None, SignatureStatus::NotApplicable, None, false)
+    } else {
+        let pe = if is_signable_binary_ext(&ext_lower) {
+            read_pe_version_info(&path)
+        } else {
+            None
+        };
+        let sig = if is_signable_binary_ext(&ext_lower) {
+            verify_authenticode_signature(&path)
+        } else {
+            SignatureStatus::NotApplicable
+        };
+        let should_hash = is_script_or_binary_ext(&ext_lower) || size_bytes <= AUTO_INSPECT_MAX_HASH_BYTES;
+        let (h, skipped) = if should_hash && size_bytes <= AUTO_INSPECT_MAX_HASH_BYTES {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                (None, false)
+            } else {
+                (compute_file_sha256(&path, cancel).ok(), false)
+            }
+        } else {
+            (None, size_bytes > AUTO_INSPECT_MAX_HASH_BYTES)
+        };
+        (pe, sig, h, skipped)
+    };
+
+    let hash_kb = sha256.as_deref().and_then(lookup_hash_knowledge);
+    let kb = lookup_file_knowledge(&name, &path_str, is_dir, &ext_lower, lang);
+    let masquerading_warning = if is_dir {
+        None
+    } else {
+        detect_path_masquerading(
+            &name_low,
+            &path_str,
+            pe_meta.as_ref().and_then(|p| p.original_name.as_deref()),
+            lang,
+        )
+    };
+    let dual_use_note = kb.as_ref().and_then(|k| k.dual_use_note.clone());
+
+    let mut deletion_safety = DeletionSafety::from_path_safety(&safety);
+    if let Some(ref k) = kb {
+        deletion_safety = DeletionSafety::combine(deletion_safety, k.deletion_safety);
+    }
+    if let Some(ref hk) = hash_kb {
+        deletion_safety = DeletionSafety::combine(deletion_safety, hk.deletion_safety);
+    }
+    if masquerading_warning.is_some() {
+        deletion_safety = DeletionSafety::combine(deletion_safety, DeletionSafety::Caution);
+    }
+
+    let (cyber_verdict, _title, verdict_summary) = synthesize_cyber_verdict(
+        &signature,
+        is_in_system_dir,
+        masquerading_warning.as_deref(),
+        hash_kb.as_ref(),
+        None,
+        None,
+        lang,
+    );
+    let identity_basis = compute_identity_basis(
+        hash_kb.is_some(),
+        &signature,
+        pe_meta.as_ref(),
+        kb.as_ref(),
+    );
+
+    let is_win_bin = kb.as_ref().is_some_and(|k| k.is_windows_binary)
+        || (is_in_system_dir && is_signable_binary_ext(&ext_lower));
+    let is_lolbas = kb.as_ref().is_some_and(|k| k.is_lolbas_class);
+
+    let winbindex_url = if is_win_bin && !is_dir {
+        Some(format!(
+            "https://winbindex.m417z.com/?file={}",
+            url_encode(&name_low)
+        ))
+    } else {
+        None
+    };
+    let lolbas_url = if is_lolbas {
+        Some("https://lolbas-project.github.io/".to_string())
+    } else {
+        None
+    };
+    let malwarebazaar_url = sha256
+        .as_ref()
+        .map(|h| format!("https://bazaar.abuse.ch/browse.php?search=sha256:{h}"));
+    let virustotal_url = sha256
+        .as_ref()
+        .map(|h| format!("https://www.virustotal.com/gui/file/{h}"));
+
+    LocalFileInspection {
+        path: path_str,
+        name,
+        ext_lower,
+        size_bytes,
+        is_dir,
+        sha256,
+        sha256_skipped_large,
+        is_in_system_dir,
+        signature,
+        pe_meta,
+        kb,
+        hash_kb,
+        masquerading_warning,
+        dual_use_note,
+        deletion_safety,
+        cyber_verdict,
+        identity_basis,
+        verdict_summary,
+        winbindex_url,
+        lolbas_url,
+        malwarebazaar_url,
+        virustotal_url,
+    }
+}
+
 /// Runs privacy-first virus & reputation check (SHA-256 only sent online; file never uploaded!).
 pub fn run_virus_check(
     name: String,
@@ -1118,32 +2175,70 @@ pub fn run_virus_check(
     on_progress: &dyn Fn(String),
 ) -> LookupResult {
     let path = PathBuf::from(&path_str);
+    let name_low = name.trim().trim_end_matches('\\').to_lowercase();
     let ext_lower = extract_ext_lower(&name);
+    let is_in_system_dir = is_windows_system_directory(&path_str);
     let safety = classify_path_safety(&path_str);
     let kb = lookup_file_knowledge(&name, &path_str, false, &ext_lower, lang);
-    let kb_summary = kb.map(|k| format!("[{}] {}", k.category_label, k.purpose));
-    let kb_advice = kb.map(|k| k.deletion_advice.to_string());
-    let mut risk = safety.risk_level();
-    if let Some(k) = kb {
-        risk = combine_risk(risk, k.risk);
+    let kb_summary = kb
+        .as_ref()
+        .map(|k| format!("[{}] {}", k.category_label, k.purpose));
+    let kb_advice = kb.as_ref().map(|k| k.deletion_advice.clone());
+    let dual_use_note = kb.as_ref().and_then(|k| k.dual_use_note.clone());
+
+    let mut deletion_safety = DeletionSafety::from_path_safety(&safety);
+    if let Some(ref k) = kb {
+        deletion_safety = DeletionSafety::combine(deletion_safety, k.deletion_safety);
     }
 
     on_progress(
         tr(
             lang,
-            "Читаю метаданные и цифровую подпись...",
-            "Reading metadata and digital signature...",
+            "Читаю метаданные и подпись (включая каталоги Windows)...",
+            "Reading metadata and signature (including Windows catalogs)...",
         )
         .to_string(),
     );
     let pe_meta = read_pe_version_info(&path);
     let signature = verify_authenticode_signature(&path);
+    let masquerading_warning = detect_path_masquerading(
+        &name_low,
+        &path_str,
+        pe_meta.as_ref().and_then(|p| p.original_name.as_deref()),
+        lang,
+    );
+    if masquerading_warning.is_some() {
+        deletion_safety = DeletionSafety::combine(deletion_safety, DeletionSafety::Caution);
+    }
 
     on_progress(tr(lang, "Вычисляю SHA-256...", "Computing SHA-256...").to_string());
     let sha256 = compute_file_sha256(&path, cancel).ok();
+    let hash_kb = sha256.as_deref().and_then(lookup_hash_knowledge);
+    if let Some(ref hk) = hash_kb {
+        deletion_safety = DeletionSafety::combine(deletion_safety, hk.deletion_safety);
+    }
+
     let virustotal_url = sha256
         .as_ref()
         .map(|h| format!("https://www.virustotal.com/gui/file/{h}"));
+    let malwarebazaar_url = sha256
+        .as_ref()
+        .map(|h| format!("https://bazaar.abuse.ch/browse.php?search=sha256:{h}"));
+    let is_win_bin = kb.as_ref().is_some_and(|k| k.is_windows_binary)
+        || (is_in_system_dir && is_signable_binary_ext(&ext_lower));
+    let winbindex_url = if is_win_bin {
+        Some(format!(
+            "https://winbindex.m417z.com/?file={}",
+            url_encode(&name_low)
+        ))
+    } else {
+        None
+    };
+    let lolbas_url = if kb.as_ref().is_some_and(|k| k.is_lolbas_class) {
+        Some("https://lolbas-project.github.io/".to_string())
+    } else {
+        None
+    };
 
     on_progress(
         tr(
@@ -1166,8 +2261,8 @@ pub fn run_virus_check(
             on_progress(
                 tr(
                     lang,
-                    "Проверяю хэш в базе CIRCL...",
-                    "Querying CIRCL Hashlookup...",
+                    "Проверяю хэш в справочнике CIRCL (CC-BY)...",
+                    "Querying CIRCL Hashlookup (CC-BY)...",
                 )
                 .to_string(),
             );
@@ -1177,84 +2272,31 @@ pub fn run_virus_check(
         None
     };
 
-    // Transparent verdict synthesis
-    let def_threat = matches!(defender, Some(DefenderVerdict::ThreatDetected(_)));
-    let circl_mal = circl
-        .as_ref()
-        .is_some_and(|c| c.known_malicious.is_some());
-    let sig_valid = matches!(signature, SignatureStatus::ValidTrusted);
-    let sig_bad = matches!(signature, SignatureStatus::InvalidOrUntrusted(_));
-    let circl_known = circl.as_ref().is_some_and(|c| c.found && c.known_malicious.is_none());
-
-    let (verdict_title, verdict_summary, verdict_risk) = if def_threat || circl_mal {
-        (
-            tr(lang, "Обнаружена угроза!", "Threat detected!").to_string(),
-            tr(
-                lang,
-                "Windows Defender или база репутации CIRCL отметили этот файл как опасный.",
-                "Windows Defender or CIRCL reputation flagged this file as malicious.",
-            )
-            .to_string(),
-            RiskLevel::Danger,
-        )
-    } else if sig_bad {
-        (
-            tr(lang, "Подпись нарушена", "Invalid signature").to_string(),
-            tr(
-                lang,
-                "Цифровая подпись файла недействительна или не доверена. Проверьте файл на VirusTotal.",
-                "Digital signature is invalid or untrusted. Verify the hash on VirusTotal.",
-            )
-            .to_string(),
-            RiskLevel::Caution,
-        )
-    } else if sig_valid && circl_known {
-        (
-            tr(lang, "Подтверждён и безопасен", "Verified & known safe").to_string(),
-            tr(
-                lang,
-                "Действующая цифровая подпись + файл найден в базе известных ПО (CIRCL NSRL), угроз нет.",
-                "Valid digital signature + matched known software database (CIRCL NSRL), no threats.",
-            )
-            .to_string(),
-            RiskLevel::Safe,
-        )
-    } else if matches!(defender, Some(DefenderVerdict::Clean)) && (sig_valid || circl_known) {
-        (
-            tr(lang, "Угроз не найдено", "No threats found").to_string(),
-            tr(
-                lang,
-                "Defender не нашёл угроз, и файл подтверждён подписью или базой CIRCL.",
-                "Defender found no threats and the file is verified by signature or CIRCL.",
-            )
-            .to_string(),
-            RiskLevel::Safe,
-        )
-    } else if matches!(defender, Some(DefenderVerdict::Clean)) {
-        (
-            tr(lang, "Defender: чисто (без подписи)", "Defender: clean (unverified)").to_string(),
-            tr(
-                lang,
-                "Угроз не найдено, но файл не имеет доверенной подписи или отсутствует в базе CIRCL.",
-                "No threats detected, though the file is unsigned or absent from CIRCL.",
-            )
-            .to_string(),
-            RiskLevel::Caution,
-        )
-    } else {
-        (
-            tr(lang, "Требуется доп. проверка", "Manual check advised").to_string(),
-            tr(
-                lang,
-                "Не удалось получить однозначный вердикт — откройте отчёт на VirusTotal по SHA-256.",
-                "Could not reach a definitive verdict — open the VirusTotal report by SHA-256.",
-            )
-            .to_string(),
-            RiskLevel::Caution,
-        )
-    };
-
-    let final_risk = combine_risk(risk, verdict_risk);
+    let (cyber_verdict, verdict_title, verdict_summary) = synthesize_cyber_verdict(
+        &signature,
+        is_in_system_dir,
+        masquerading_warning.as_deref(),
+        hash_kb.as_ref(),
+        defender.as_ref(),
+        circl.as_ref(),
+        lang,
+    );
+    let identity_basis = compute_identity_basis(
+        hash_kb.is_some(),
+        &signature,
+        pe_meta.as_ref(),
+        kb.as_ref(),
+    );
+    let final_risk = combine_risk(
+        deletion_safety.to_legacy_risk(),
+        match cyber_verdict {
+            CyberVerdict::KnownThreat => RiskLevel::Danger,
+            CyberVerdict::Suspicious => RiskLevel::Caution,
+            CyberVerdict::KnownLegitimate
+            | CyberVerdict::NoThreatsFound
+            | CyberVerdict::InsufficientData => RiskLevel::Safe,
+        },
+    );
     let browser_search_url = build_browser_url(&name, false, &ext_lower);
 
     LookupResult {
@@ -1263,6 +2305,12 @@ pub fn run_virus_check(
         target_path: path_str,
         is_dir: false,
         risk: final_risk,
+        deletion_safety,
+        cyber_verdict,
+        identity_basis,
+        is_in_system_dir,
+        masquerading_warning,
+        dual_use_note,
         verdict_title,
         verdict_summary,
         sha256,
@@ -1275,11 +2323,15 @@ pub fn run_virus_check(
         web_snippet: None,
         web_error: None,
         virustotal_url,
+        winbindex_url,
+        lolbas_url,
+        malwarebazaar_url,
         browser_search_url,
     }
 }
 
 /// Searches Wikipedia (RU -> EN) and DuckDuckGo Instant Answer for a file or folder.
+/// (Replacement with browser Google search + opt-in AI assistant belongs to Stage 6.)
 pub fn run_web_lookup(
     name: String,
     path_str: String,
@@ -1288,18 +2340,24 @@ pub fn run_web_lookup(
     on_progress: &dyn Fn(String),
 ) -> LookupResult {
     let path = PathBuf::from(&path_str);
+    let name_low = name.trim().trim_end_matches('\\').to_lowercase();
     let ext_lower = if is_dir {
         String::new()
     } else {
         extract_ext_lower(&name)
     };
+    let is_in_system_dir = is_windows_system_directory(&path_str);
     let safety = classify_path_safety(&path_str);
     let kb = lookup_file_knowledge(&name, &path_str, is_dir, &ext_lower, lang);
-    let kb_summary = kb.map(|k| format!("[{}] {}", k.category_label, k.purpose));
-    let kb_advice = kb.map(|k| k.deletion_advice.to_string());
-    let mut risk = safety.risk_level();
-    if let Some(k) = kb {
-        risk = combine_risk(risk, k.risk);
+    let kb_summary = kb
+        .as_ref()
+        .map(|k| format!("[{}] {}", k.category_label, k.purpose));
+    let kb_advice = kb.as_ref().map(|k| k.deletion_advice.clone());
+    let dual_use_note = kb.as_ref().and_then(|k| k.dual_use_note.clone());
+
+    let mut deletion_safety = DeletionSafety::from_path_safety(&safety);
+    if let Some(ref k) = kb {
+        deletion_safety = DeletionSafety::combine(deletion_safety, k.deletion_safety);
     }
 
     let (pe_meta, signature) = if is_dir {
@@ -1314,6 +2372,45 @@ pub fn run_web_lookup(
             .to_string(),
         );
         (read_pe_version_info(&path), verify_authenticode_signature(&path))
+    };
+    let masquerading_warning = if is_dir {
+        None
+    } else {
+        detect_path_masquerading(
+            &name_low,
+            &path_str,
+            pe_meta.as_ref().and_then(|p| p.original_name.as_deref()),
+            lang,
+        )
+    };
+    if masquerading_warning.is_some() {
+        deletion_safety = DeletionSafety::combine(deletion_safety, DeletionSafety::Caution);
+    }
+
+    let (cyber_verdict, _, _) = synthesize_cyber_verdict(
+        &signature,
+        is_in_system_dir,
+        masquerading_warning.as_deref(),
+        None,
+        None,
+        None,
+        lang,
+    );
+    let identity_basis = compute_identity_basis(false, &signature, pe_meta.as_ref(), kb.as_ref());
+    let is_win_bin = kb.as_ref().is_some_and(|k| k.is_windows_binary)
+        || (is_in_system_dir && is_signable_binary_ext(&ext_lower));
+    let winbindex_url = if is_win_bin && !is_dir {
+        Some(format!(
+            "https://winbindex.m417z.com/?file={}",
+            url_encode(&name_low)
+        ))
+    } else {
+        None
+    };
+    let lolbas_url = if kb.as_ref().is_some_and(|k| k.is_lolbas_class) {
+        Some("https://lolbas-project.github.io/".to_string())
+    } else {
+        None
     };
 
     on_progress(
@@ -1407,7 +2504,13 @@ pub fn run_web_lookup(
         target_name: name.clone(),
         target_path: path_str,
         is_dir,
-        risk,
+        risk: deletion_safety.to_legacy_risk(),
+        deletion_safety,
+        cyber_verdict,
+        identity_basis,
+        is_in_system_dir,
+        masquerading_warning,
+        dual_use_note,
         verdict_title,
         verdict_summary,
         sha256: None,
@@ -1420,6 +2523,9 @@ pub fn run_web_lookup(
         web_snippet,
         web_error,
         virustotal_url: None,
+        winbindex_url,
+        lolbas_url,
+        malwarebazaar_url: None,
         browser_search_url: build_browser_url(&name, is_dir, &ext_lower),
     }
 }
@@ -1483,18 +2589,176 @@ mod tests {
     }
 
     #[test]
-    fn reads_pe_metadata_and_signature_of_system_binary() {
+    fn enforces_cyber_verdict_truth_invariants() {
+        // 1. Unknown unsigned file is NEVER marked as threat or suspicious
+        let (v, _, msg) = synthesize_cyber_verdict(
+            &SignatureStatus::Unsigned,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Language::En,
+        );
+        assert_eq!(v, CyberVerdict::InsufficientData);
+        assert!(msg.contains("does NOT mean"));
+
+        // 2. CIRCL hit alone NEVER marks file as KnownLegitimate
+        let circl_hit = CirclHashInfo {
+            found: true,
+            file_name: Some("foo.dll".into()),
+            ..Default::default()
+        };
+        let (v2, _, msg2) = synthesize_cyber_verdict(
+            &SignatureStatus::Unsigned,
+            false,
+            None,
+            None,
+            None,
+            Some(&circl_hit),
+            Language::En,
+        );
+        assert_eq!(v2, CyberVerdict::InsufficientData);
+        assert!(msg2.contains("CIRCL"));
+
+        // 3. CIRCL hit + Defender Clean -> NoThreatsFound (still NOT KnownLegitimate)
+        let (v3, _, msg3) = synthesize_cyber_verdict(
+            &SignatureStatus::Unsigned,
+            false,
+            None,
+            None,
+            Some(&DefenderVerdict::Clean),
+            Some(&circl_hit),
+            Language::Ru,
+        );
+        assert_eq!(v3, CyberVerdict::NoThreatsFound);
+        assert!(msg3.contains("не гарантия"));
+
+        // 4. Third-party valid signature alone -> InsufficientData + explicit caveat
+        let vendor_sig = SignatureStatus::ValidEmbedded {
+            signer: Some("Random Vendor LLC".into()),
+        };
+        let (v4, _, msg4) = synthesize_cyber_verdict(
+            &vendor_sig,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Language::En,
+        );
+        assert_eq!(v4, CyberVerdict::InsufficientData);
+        assert!(msg4.contains("does not guarantee safety"));
+
+        // 5. System binary masquerading outside System32 -> Suspicious
+        let masq = detect_path_masquerading(
+            "svchost.exe",
+            r"C:\Users\trix\AppData\Local\Temp\svchost.exe",
+            None,
+            Language::En,
+        );
+        assert!(masq.is_some());
+        let (v5, _, _) = synthesize_cyber_verdict(
+            &SignatureStatus::Unsigned,
+            false,
+            masq.as_deref(),
+            None,
+            None,
+            None,
+            Language::En,
+        );
+        assert_eq!(v5, CyberVerdict::Suspicious);
+
+        // 6. Invalid signature -> Suspicious
+        let bad_sig = SignatureStatus::InvalidOrUntrusted {
+            code: "0x80096010".into(),
+            signer: None,
+        };
+        let (v6, _, _) = synthesize_cyber_verdict(
+            &bad_sig,
+            false,
+            None,
+            None,
+            Some(&DefenderVerdict::Clean),
+            None,
+            Language::En,
+        );
+        assert_eq!(v6, CyberVerdict::Suspicious);
+
+        // 7. Defender threat or CIRCL malicious -> KnownThreat
+        let def_threat = DefenderVerdict::ThreatDetected("Trojan:Win32/Test".into());
+        let (v7, _, _) = synthesize_cyber_verdict(
+            &vendor_sig,
+            false,
+            None,
+            None,
+            Some(&def_threat),
+            None,
+            Language::En,
+        );
+        assert_eq!(v7, CyberVerdict::KnownThreat);
+
+        let circl_mal = CirclHashInfo {
+            found: true,
+            known_malicious: Some("Malware".into()),
+            ..Default::default()
+        };
+        let (v8, _, _) = synthesize_cyber_verdict(
+            &SignatureStatus::Unsigned,
+            false,
+            None,
+            None,
+            None,
+            Some(&circl_mal),
+            Language::En,
+        );
+        assert_eq!(v8, CyberVerdict::KnownThreat);
+    }
+
+    #[test]
+    fn reads_pe_metadata_and_windows_catalog_signature_of_system_binaries() {
         #[cfg(target_os = "windows")]
         {
-            let sys = Path::new(r"C:\Windows\System32\cmd.exe");
-            if sys.is_file() {
-                let pe = read_pe_version_info(sys).expect("cmd.exe PE version info");
-                assert!(pe.company.is_some() || pe.description.is_some());
-                let sig = verify_authenticode_signature(sys);
-                assert!(
-                    matches!(sig, SignatureStatus::ValidTrusted | SignatureStatus::Unsigned),
-                    "unexpected signature state: {sig:?}"
+            let cancel = AtomicBool::new(false);
+            for path_s in [
+                r"C:\Windows\System32\cmd.exe",
+                r"C:\Windows\System32\kernel32.dll",
+            ] {
+                let p = Path::new(path_s);
+                if !p.is_file() {
+                    continue;
+                }
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                let sz = std::fs::metadata(p).unwrap().len();
+                let insp = inspect_local_file_offline(
+                    name.clone(),
+                    path_s.to_string(),
+                    sz,
+                    false,
+                    Language::Ru,
+                    &cancel,
                 );
+                let pe = insp.pe_meta.expect("PE version info must exist");
+                assert!(
+                    pe.original_name.is_some() || pe.description.is_some() || pe.version.is_some(),
+                    "{path_s} missing expected PE version fields: {pe:?}"
+                );
+                assert!(
+                    insp.signature.is_valid(),
+                    "{path_s} expected valid embedded or Windows catalog signature, got {:?}",
+                    insp.signature
+                );
+                let signer = insp.signature.signer().unwrap_or("");
+                assert!(
+                    signer.to_lowercase().contains("microsoft"),
+                    "{path_s} expected Microsoft signer, got {signer:?}"
+                );
+                assert_eq!(insp.deletion_safety, DeletionSafety::Blocked);
+                assert_eq!(insp.cyber_verdict, CyberVerdict::KnownLegitimate);
+                if name.eq_ignore_ascii_case("cmd.exe") {
+                    assert!(insp.dual_use_note.is_some(), "cmd.exe must carry dual-use note");
+                    assert!(insp.lolbas_url.is_some());
+                }
             }
         }
     }

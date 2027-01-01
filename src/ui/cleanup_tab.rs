@@ -4,12 +4,18 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, CornerRadius, Margin, Rect, RichText, Stroke, StrokeKind};
 
 use crate::i18n::{format_bytes_lang, tr, Language};
+use crate::storage::{
+    cleanup_dbs_compressed_bytes, storage_backend, CleanupDbKind, StorageBackend,
+};
 use crate::theme::{font_bold, font_regular, font_semibold, lerp_color, ThemePalette};
 use crate::tweaks::cleanup::open_folder_in_explorer;
+use crate::tweaks::process_locks::active_lock_hint_for_tweak;
 use crate::tweaks::{
     CleanupPreset, CleanupSection, RiskLevel, Tweak, TweakCategory, TweakMetadata, TweakStatus,
 };
-use crate::ui::{icons, layout_single_line_ellipsis, HoverInfo, TrixApp};
+use crate::ui::{
+    fit_modal_size, icons, layout_single_line_ellipsis, DbUpdateUiState, HoverInfo, TrixApp,
+};
 
 const PURPLE_ALL_SELECT: Color32 = Color32::from_rgb(155, 89, 255);
 
@@ -251,27 +257,27 @@ fn render_preset_pills(
                     tr(lang, "Пресет: Стандартный", "Preset: Standard"),
                     tr(
                         lang,
-                        "Включает всё из «Безопасного» плюс глубокие безопасные цели Winapp2 и Winsys (ServiceProfiles Temp, NVIDIA App ota-artifacts, Developer Tools, CentBrowser, мультимедиа, Adobe, игры и логи).",
-                        "Includes everything in Safe plus deep safe Winapp2/Winsys targets (ServiceProfiles Temp, NVIDIA App ota-artifacts, Developer Tools, CentBrowser, multimedia, Adobe, games, and logs).",
+                        "Включает «Безопасный», проверенные цели Winapp2/Winsys (ServiceProfiles Temp, NVIDIA App, Developer Tools, браузеры, игры, логи), битые ярлыки и базовые правила реестра с откатом (пути HKCU, MUICache, правила Брандмауэра).",
+                        "Includes Safe, proven Winapp2/Winsys targets (ServiceProfiles Temp, NVIDIA App, Developer Tools, browsers, games, logs), broken shortcuts, and rollback-backed basic registry rules (HKCU paths, MUICache, Firewall rules).",
                     ),
                     Some(tr(
                         lang,
-                        "Опасные и осторожные пункты (Package Cache, точки восстановления, Корзина, веса ИИ-моделей) НЕ выбираются.",
-                        "Caution and high-risk items (Package Cache, Restore Points, Recycle Bin, AI weights) are NOT selected.",
+                        "Очистка реестра удаляет лишь устаревшие ссылки (не ускоряет Windows). Опасные пункты (Package Cache, точки восстановления, COM/ActiveX, типы документов) НЕ выбираются.",
+                        "Registry cleanup removes outdated links only (does not speed up Windows). High-risk items (Package Cache, Restore Points, COM/ActiveX, document types) are NOT selected.",
                     )),
-                    RiskLevel::Safe,
+                    RiskLevel::Caution,
                 ),
                 CleanupPreset::Aggressive => (
                     tr(lang, "Пресет: Агрессивный", "Preset: Aggressive"),
                     tr(
                         lang,
-                        "Отмечает ВСЕ доступные пункты чистки, включая осторожные (Корзина, Prefetch, WinSxS, реестр, кэш ИИ-моделей) и высокий риск (Package Cache, Windows.old, точки восстановления).",
-                        "Selects ALL available cleanup items including caution (Recycle Bin, Prefetch, WinSxS, registry, AI weights) and high-risk items (Package Cache, Windows.old, Restore Points).",
+                        "Отмечает только доступные пункты с реально найденными объектами, включая осторожные (Корзина, Prefetch, WinSxS, весь реестр, кэш ИИ-моделей) и высокий риск (Package Cache, Windows.old, точки восстановления).",
+                        "Selects only available items with detected targets, including caution (Recycle Bin, Prefetch, WinSxS, all registry rules, AI weights) and high-risk items (Package Cache, Windows.old, Restore Points).",
                     ),
                     Some(tr(
                         lang,
-                        "Перед применением красных пунктов обязательно появится окно подтверждения.",
-                        "High-risk items always ask for confirmation before running.",
+                        "Пустые и недоступные пункты не отмечаются. Перед запуском обязательно появится сводка с подтверждением.",
+                        "Empty and unavailable entries are skipped. A confirmation summary is always shown before running.",
                     )),
                     RiskLevel::Danger,
                 ),
@@ -285,6 +291,8 @@ fn render_preset_pills(
                 description: desc.to_string(),
                 warning: warn.map(str::to_string),
                 risk,
+                deletion_safety: None,
+                cyber_verdict: None,
                 detail: Some(detail),
             });
         }
@@ -309,10 +317,14 @@ fn hover_info_for_tweak(
     status: Option<&TweakStatus>,
     lang: Language,
     extra_action: Option<&str>,
+    lock_hint: Option<&str>,
 ) -> HoverInfo {
     let mut detail_parts: Vec<String> = Vec::new();
     if let Some(action) = extra_action {
         detail_parts.push(action.to_string());
+    }
+    if let Some(lh) = lock_hint {
+        detail_parts.push(format!("⚠ {lh}"));
     }
     match status {
         Some(TweakStatus::Cleanable { bytes, files }) if *files > 0 || *bytes > 0 => {
@@ -372,6 +384,8 @@ fn hover_info_for_tweak(
         description: meta.localized_description(lang).to_string(),
         warning: meta.localized_warning(lang).map(str::to_string),
         risk: meta.risk,
+        deletion_safety: None,
+        cyber_verdict: None,
         detail: if detail_parts.is_empty() {
             None
         } else {
@@ -396,6 +410,7 @@ fn render_cleanup_section_card(
     open_folder_target: &mut Option<PathBuf>,
     quick_clean_target: &mut Option<&'static str>,
     inspect_reg_target: &mut Option<&'static str>,
+    revert_target: &mut Option<Arc<dyn Tweak>>,
     next_hovered: &mut Option<HoverInfo>,
 ) {
     let total_section_bytes = section_bytes(app, visible_ids);
@@ -485,10 +500,27 @@ fn render_cleanup_section_card(
                 String::new()
             };
             let title_full = format!("{title}{count_part}");
-            let title_galley = ui.painter().layout_no_wrap(
-                title_full,
+            let bytes_label = if total_section_bytes > 0 {
+                format_bytes_lang(total_section_bytes, lang)
+            } else {
+                String::new()
+            };
+            let bytes_w = if bytes_label.is_empty() {
+                0.0
+            } else {
+                ui.painter()
+                    .layout_no_wrap(bytes_label.clone(), font_semibold(12.0), palette.accent_hover)
+                    .size()
+                    .x
+                    + 10.0
+            };
+            let max_title_w = (toggle_rect.width() - 28.0 - bytes_w).max(40.0);
+            let title_galley = layout_single_line_ellipsis(
+                ui.painter(),
+                &title_full,
                 font_semibold(13.5),
                 palette.text_primary,
+                max_title_w,
             );
             let title_w = title_galley.size().x;
             ui.painter().galley(
@@ -500,15 +532,45 @@ fn render_cleanup_section_card(
                 palette.text_primary,
             );
 
-            if total_section_bytes > 0 {
-                let bytes_label = format_bytes_lang(total_section_bytes, lang);
-                ui.painter().text(
-                    egui::pos2(toggle_rect.left() + 24.0 + title_w + 10.0, toggle_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    bytes_label,
+            if !bytes_label.is_empty() {
+                let bytes_max = (toggle_rect.right() - (toggle_rect.left() + 24.0 + title_w + 10.0))
+                    .max(24.0);
+                let bg = layout_single_line_ellipsis(
+                    ui.painter(),
+                    &bytes_label,
                     font_semibold(12.0),
                     palette.accent_hover,
+                    bytes_max,
                 );
+                ui.painter().galley(
+                    egui::pos2(
+                        toggle_rect.left() + 24.0 + title_w + 10.0,
+                        toggle_rect.center().y - bg.size().y * 0.5,
+                    ),
+                    bg,
+                    palette.accent_hover,
+                );
+            }
+            if toggle_resp.hovered() {
+                let detail = if bytes_label.is_empty() {
+                    title_full.clone()
+                } else {
+                    format!("{title_full} • {bytes_label}")
+                };
+                *next_hovered = Some(HoverInfo {
+                    title: title.to_string(),
+                    description: tr(
+                        lang,
+                        "Нажмите, чтобы свернуть или развернуть этот раздел.",
+                        "Click to collapse or expand this section.",
+                    )
+                    .to_string(),
+                    warning: None,
+                    risk: RiskLevel::Safe,
+                    deletion_safety: None,
+                    cyber_verdict: None,
+                    detail: Some(detail),
+                });
             }
 
             // Select All square checkbox (LMB: safe -> blue; RMB: all incl. caution/danger -> purple!)
@@ -580,6 +642,8 @@ fn render_cleanup_section_card(
                     } else {
                         RiskLevel::Safe
                     },
+                    deletion_safety: None,
+                    cyber_verdict: None,
                     detail: None,
                 });
             }
@@ -635,6 +699,7 @@ fn render_cleanup_section_card(
                     open_folder_target,
                     quick_clean_target,
                     inspect_reg_target,
+                    revert_target,
                     next_hovered,
                 );
                 if idx + 1 < visible_ids.len() {
@@ -654,6 +719,7 @@ fn render_cleanup_row(
     open_folder_target: &mut Option<PathBuf>,
     quick_clean_target: &mut Option<&'static str>,
     inspect_reg_target: &mut Option<&'static str>,
+    revert_target: &mut Option<Arc<dyn Tweak>>,
     next_hovered: &mut Option<HoverInfo>,
 ) {
     let Some(meta) = app.cached_meta(id).cloned() else {
@@ -661,8 +727,11 @@ fn render_cleanup_row(
     };
     let status = app.statuses.get(id).cloned();
     let is_unavailable = matches!(status, Some(TweakStatus::Unavailable(_)));
-    let can_toggle = !is_unavailable && !app.is_applying;
+    let is_applied = matches!(status, Some(TweakStatus::Applied));
+    let show_revert_btn = is_applied && meta.reversible;
+    let can_toggle = !is_unavailable && !is_applied && !app.is_applying;
     let is_checked = app.selected.contains(id);
+    let lock_hint = active_lock_hint_for_tweak(id, &app.running_processes, lang);
     let folder_path_buf = meta.folder_path.clone();
     let folder_str = folder_path_buf
         .as_ref()
@@ -872,22 +941,89 @@ fn render_cleanup_row(
             "~/.cache/clip, ~/.cache/torch (codex-runtimes excluded)",
         )
         .to_string()
+    } else if id == "cleanup_windows_font_cache" {
+        tr(
+            lang,
+            "ServiceProfiles\\LocalService\\...\\FontCache (*.dat, перезапуск службы)",
+            "ServiceProfiles\\LocalService\\...\\FontCache (*.dat, restarts service)",
+        )
+        .to_string()
+    } else if id == "cleanup_windows_installer_tmp" {
+        tr(
+            lang,
+            "C:\\Windows\\Installer\\MSI*.tmp-* (рабочие .msi/.msp защищены)",
+            "C:\\Windows\\Installer\\MSI*.tmp-* (active .msi/.msp protected)",
+        )
+        .to_string()
+    } else if id == "cleanup_browser_history_telemetry" {
+        tr(
+            lang,
+            "История, Top Sites, фавиконки и телеметрия (пароли/куки/закладки защищены)",
+            "History, Top Sites, favicons & telemetry (passwords/cookies/bookmarks safe)",
+        )
+        .to_string()
+    } else if id == "cleanup_deep_experimental" {
+        tr(
+            lang,
+            "Чувствительные правила с предупреждениями и экспериментальный Winapp3",
+            "Sensitive warning-flagged entries and experimental Winapp3 rules",
+        )
+        .to_string()
+    } else if id == "cleanup_custom_ini_rules" {
+        tr(
+            lang,
+            "Файлы по импортированным пользовательским правилам (.ini внутри .exe)",
+            "Files matched by imported custom .ini rules (stored inside .exe)",
+        )
+        .to_string()
+    } else if id == "roomy_hibernation" {
+        tr(
+            lang,
+            "C:\\hiberfil.sys — отключает гибернацию и Быстрый запуск (обратимо)",
+            "C:\\hiberfil.sys — disables Hibernation & Fast Startup (reversible)",
+        )
+        .to_string()
+    } else if id == "roomy_steam_unplayed" {
+        tr(
+            lang,
+            "Игры Steam, не запускались 2+ мес. • удаление через штатный Steam",
+            "Steam games untouched 2+ months • uninstalls safely via Steam",
+        )
+        .to_string()
+    } else if id == "roomy_appdata_orphans" {
+        tr(
+            lang,
+            "Папки AppData без установленных программ (3+ мес.) • в Корзину",
+            "Orphaned AppData folders (3+ months untouched) • moves to Recycle Bin",
+        )
+        .to_string()
     } else {
         folder_str.clone()
     };
 
     let has_folder_btn = folder_path_buf.is_some();
-    let has_inspect_btn = !is_unavailable;
+    let has_inspect_btn = !is_unavailable && !show_revert_btn;
 
     let row_w = ui.available_width();
     let row_h = 56.0;
     let (row_rect, _) = ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::hover());
 
     // Right-aligned zones: [size badge] [folder icon?] [list/inspect icon?] [quick-clean icon] [checkbox]
-    let cb_zone_w = 34.0;
-    let cb_center = egui::pos2(row_rect.right() - 17.0, row_rect.center().y);
-    let icon_sz = 28.0;
-    let icon_gap = 6.0;
+    let compact_row = row_w < 380.0;
+    let cb_zone_w = if compact_row { 28.0 } else { 34.0 };
+    let cb_center = egui::pos2(row_rect.right() - cb_zone_w * 0.5, row_rect.center().y);
+    let icon_sz = if compact_row { 24.0 } else { 28.0 };
+    let icon_gap = if compact_row { 4.0 } else { 6.0 };
+
+    let revert_btn_rect = if show_revert_btn {
+        let rw = if compact_row { 74.0 } else { 96.0 };
+        Some(Rect::from_min_size(
+            egui::pos2(row_rect.right() - rw - 6.0, row_rect.center().y - 13.0),
+            egui::vec2(rw, 26.0),
+        ))
+    } else {
+        None
+    };
 
     let clean_btn_rect = Rect::from_min_size(
         egui::pos2(
@@ -897,7 +1033,9 @@ fn render_cleanup_row(
         egui::vec2(icon_sz, icon_sz),
     );
 
-    let mut cursor_x = clean_btn_rect.left();
+    let mut cursor_x = revert_btn_rect
+        .map(|r| r.left())
+        .unwrap_or(clean_btn_rect.left());
     let inspect_btn_rect = if has_inspect_btn {
         let r = Rect::from_min_size(
             egui::pos2(
@@ -1093,14 +1231,25 @@ fn render_cleanup_row(
         }
         Some(TweakStatus::SystemAction(label)) => ((*label).to_string(), palette.accent_hover),
         Some(TweakStatus::Unavailable(reason)) => (reason.clone(), palette.text_muted),
-        Some(TweakStatus::Applied) => (tr(lang, "Готово", "Done").to_string(), palette.success),
+        Some(TweakStatus::Applied) => {
+            if id == "roomy_hibernation" {
+                (tr(lang, "Отключена", "Disabled").to_string(), palette.success)
+            } else {
+                (tr(lang, "Готово", "Done").to_string(), palette.success)
+            }
+        }
         Some(TweakStatus::NotApplied) => ("—".to_string(), palette.text_muted),
     };
 
-    let badge_right_x = actions_left_x - 14.0;
-    let badge_galley = ui
-        .painter()
-        .layout_no_wrap(badge_text, font_semibold(12.0), badge_color);
+    let badge_right_x = actions_left_x - if compact_row { 8.0 } else { 14.0 };
+    let badge_max_w = (row_w * 0.28).clamp(64.0, 148.0);
+    let badge_galley = layout_single_line_ellipsis(
+        ui.painter(),
+        &badge_text,
+        font_semibold(12.0),
+        badge_color,
+        badge_max_w,
+    );
     let badge_left_x = badge_right_x - badge_galley.size().x;
     ui.painter().galley(
         egui::pos2(
@@ -1150,17 +1299,22 @@ fn render_cleanup_row(
         icons::paint_risk_dot(ui.painter(), dot_center, dot_color);
     }
 
+    let (sub_text, sub_color) = if let Some(ref lh) = lock_hint {
+        (lh.as_str(), palette.warning)
+    } else {
+        (display_sub.as_str(), palette.text_muted)
+    };
     let sub_galley = layout_single_line_ellipsis(
         ui.painter(),
-        &display_sub,
+        sub_text,
         font_regular(11.5),
-        palette.text_muted,
+        sub_color,
         max_text_w,
     );
     ui.painter().galley(
         egui::pos2(text_left_x, row_rect.top() + 31.0),
         sub_galley,
-        palette.text_muted,
+        sub_color,
     );
 
     // Paint Folder icon button
@@ -1205,7 +1359,13 @@ fn render_cleanup_row(
                     "Action: open folder in Explorer",
                 )
             };
-            *next_hovered = Some(hover_info_for_tweak(&meta, status.as_ref(), lang, Some(hint)));
+            *next_hovered = Some(hover_info_for_tweak(
+                &meta,
+                status.as_ref(),
+                lang,
+                Some(hint),
+                lock_hint.as_deref(),
+            ));
         }
         if !is_unavailable && f_resp.clicked() {
             *open_folder_target = folder_path_buf;
@@ -1246,75 +1406,126 @@ fn render_cleanup_row(
                 "Действие: посмотреть список найденных файлов/записей и настроить исключения",
                 "Action: inspect detected files/entries and configure exclusions",
             );
-            *next_hovered = Some(hover_info_for_tweak(&meta, status.as_ref(), lang, Some(hint)));
+            *next_hovered = Some(hover_info_for_tweak(
+                &meta,
+                status.as_ref(),
+                lang,
+                Some(hint),
+                lock_hint.as_deref(),
+            ));
         }
         if i_resp.clicked() {
             *inspect_reg_target = Some(id);
         }
     }
 
-    // Paint Quick-Clean icon button
-    let c_hov_t = ui.ctx().animate_bool_with_time(
-        ui.make_persistent_id(("c_btn_hov", id)),
-        can_toggle && clean_resp.hovered(),
-        0.10,
-    );
-    if c_hov_t > 0.01 || any_hovered {
-        let c_bg = if c_hov_t > 0.01 {
-            Color32::from_rgba_unmultiplied(
-                palette.accent.r(),
-                palette.accent.g(),
-                palette.accent.b(),
-                (c_hov_t * 44.0) as u8,
-            )
-        } else {
-            Color32::from_rgba_unmultiplied(
-                palette.bg_elevated.r(),
-                palette.bg_elevated.g(),
-                palette.bg_elevated.b(),
-                110,
-            )
-        };
-        ui.painter()
-            .rect_filled(clean_btn_rect, CornerRadius::same(6), c_bg);
-        ui.painter().rect_stroke(
-            clean_btn_rect,
-            CornerRadius::same(6),
-            Stroke::new(
-                1.0_f32,
-                lerp_color(palette.border_subtle, palette.accent, c_hov_t),
-            ),
-            StrokeKind::Inside,
-        );
-    }
-    let clean_icon_col = if !can_toggle {
-        palette.text_muted
+    if let Some(rr) = revert_btn_rect {
+        let rev_resp = ui
+            .allocate_new_ui(egui::UiBuilder::new().max_rect(rr), |ui| {
+                ui.add_enabled(
+                    !app.is_applying,
+                    egui::Button::new(
+                        RichText::new(tr(lang, "Включить", "Revert"))
+                            .font(font_semibold(11.5))
+                            .color(palette.text_primary),
+                    )
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(rr.size()),
+                )
+            })
+            .inner
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if rev_resp.hovered() {
+            let hint = tr(
+                lang,
+                "Действие: вернуть настройку обратно (powercfg /h on)",
+                "Action: revert this change (powercfg /h on)",
+            );
+            *next_hovered = Some(hover_info_for_tweak(
+                &meta,
+                status.as_ref(),
+                lang,
+                Some(hint),
+                lock_hint.as_deref(),
+            ));
+        }
+        if !app.is_applying && rev_resp.clicked() {
+            if let Some(tw) = app.tweak_by_id(id) {
+                *revert_target = Some(tw);
+            }
+        }
     } else {
-        lerp_color(palette.text_secondary, palette.accent_hover, c_hov_t)
-    };
-    icons::paint_clean_icon(ui.painter(), clean_btn_rect.center(), 14.0, clean_icon_col);
-
-    if clean_resp.hovered() {
-        let hint = tr(
-            lang,
-            "Действие: сразу применить только этот пункт",
-            "Action: apply only this item right now",
+        // Paint Quick-Clean icon button
+        let c_hov_t = ui.ctx().animate_bool_with_time(
+            ui.make_persistent_id(("c_btn_hov", id)),
+            can_toggle && clean_resp.hovered(),
+            0.10,
         );
-        *next_hovered = Some(hover_info_for_tweak(&meta, status.as_ref(), lang, Some(hint)));
-    }
-    if can_toggle && clean_resp.clicked() {
-        *quick_clean_target = Some(id);
-    }
+        if c_hov_t > 0.01 || any_hovered {
+            let c_bg = if c_hov_t > 0.01 {
+                Color32::from_rgba_unmultiplied(
+                    palette.accent.r(),
+                    palette.accent.g(),
+                    palette.accent.b(),
+                    (c_hov_t * 44.0) as u8,
+                )
+            } else {
+                Color32::from_rgba_unmultiplied(
+                    palette.bg_elevated.r(),
+                    palette.bg_elevated.g(),
+                    palette.bg_elevated.b(),
+                    110,
+                )
+            };
+            ui.painter()
+                .rect_filled(clean_btn_rect, CornerRadius::same(6), c_bg);
+            ui.painter().rect_stroke(
+                clean_btn_rect,
+                CornerRadius::same(6),
+                Stroke::new(
+                    1.0_f32,
+                    lerp_color(palette.border_subtle, palette.accent, c_hov_t),
+                ),
+                StrokeKind::Inside,
+            );
+        }
+        let clean_icon_col = if !can_toggle {
+            palette.text_muted
+        } else {
+            lerp_color(palette.text_secondary, palette.accent_hover, c_hov_t)
+        };
+        icons::paint_clean_icon(ui.painter(), clean_btn_rect.center(), 14.0, clean_icon_col);
 
-    // Paint Checkbox
-    icons::paint_checkbox(
-        ui.painter(),
-        cb_center,
-        is_checked,
-        can_toggle,
-        row_hov_t,
-        palette,
-    );
+        if clean_resp.hovered() {
+            let hint = tr(
+                lang,
+                "Действие: сразу применить только этот пункт",
+                "Action: apply only this item right now",
+            );
+            *next_hovered = Some(hover_info_for_tweak(
+                &meta,
+                status.as_ref(),
+                lang,
+                Some(hint),
+                lock_hint.as_deref(),
+            ));
+        }
+        if can_toggle && clean_resp.clicked() {
+            *quick_clean_target = Some(id);
+        }
+
+        // Paint Checkbox
+        icons::paint_checkbox(
+            ui.painter(),
+            cb_center,
+            is_checked,
+            can_toggle,
+            row_hov_t,
+            palette,
+        );
+    }
 
     // Row click toggles checkbox; row hover populates left sidebar info panel
     let left_resp = if can_toggle {
@@ -1329,7 +1540,13 @@ fn render_cleanup_row(
     };
 
     if (left_resp.hovered() || right_resp.hovered()) && next_hovered.is_none() {
-        *next_hovered = Some(hover_info_for_tweak(&meta, status.as_ref(), lang, None));
+        *next_hovered = Some(hover_info_for_tweak(
+            &meta,
+            status.as_ref(),
+            lang,
+            None,
+            lock_hint.as_deref(),
+        ));
     }
 
     if can_toggle && (left_resp.clicked() || right_resp.clicked()) {
@@ -1355,6 +1572,7 @@ pub fn render(
     let mut system_all: Vec<&'static str> = Vec::new();
     let mut internet_all: Vec<&'static str> = Vec::new();
     let mut apps_all: Vec<&'static str> = Vec::new();
+    let mut big_savers_all: Vec<&'static str> = Vec::new();
     let mut registry_all: Vec<&'static str> = Vec::new();
     let mut disk_all: Vec<(&'static str, Arc<dyn Tweak>)> = Vec::new();
 
@@ -1369,6 +1587,7 @@ pub fn render(
             CleanupSection::System => system_all.push(id),
             CleanupSection::Internet => internet_all.push(id),
             CleanupSection::AppsAndBrowsers => apps_all.push(id),
+            CleanupSection::BigSavers => big_savers_all.push(id),
             CleanupSection::Registry => registry_all.push(id),
             CleanupSection::DiskOptimization => {
                 if let Some(tw) = app.tweak_by_id(id) {
@@ -1378,8 +1597,9 @@ pub fn render(
         }
     }
 
-    // Scan totals across all detected cleanable items
+    // Scan totals across all detected cleanable items (BigSavers tracked separately like Roomy!)
     let mut total_found_bytes: u64 = 0;
+    let mut big_savers_found_bytes: u64 = 0;
     let mut safe_found_bytes: u64 = 0;
     let mut standard_found_bytes: u64 = 0;
     let mut detected_apps_count: usize = 0;
@@ -1389,13 +1609,19 @@ pub fn render(
         if meta.category != TweakCategory::Cleanup {
             continue;
         }
+        if meta.section == CleanupSection::BigSavers {
+            if let Some(TweakStatus::Cleanable { bytes, .. }) = app.statuses.get(id) {
+                big_savers_found_bytes = big_savers_found_bytes.saturating_add(*bytes);
+            }
+            continue;
+        }
         match app.statuses.get(id) {
             Some(TweakStatus::Cleanable { bytes, .. }) => {
                 total_found_bytes = total_found_bytes.saturating_add(*bytes);
-                if meta.min_preset == CleanupPreset::Safe {
+                if meta.recommended_preset == CleanupPreset::Safe {
                     safe_found_bytes = safe_found_bytes.saturating_add(*bytes);
                 }
-                if matches!(meta.min_preset, CleanupPreset::Safe | CleanupPreset::Standard) {
+                if CleanupPreset::Standard.includes(meta.recommended_preset) {
                     standard_found_bytes = standard_found_bytes.saturating_add(*bytes);
                 }
                 if meta.section == CleanupSection::AppsAndBrowsers {
@@ -1432,45 +1658,194 @@ pub fn render(
 
     let mut trigger_rescan = false;
 
-    // Clean Page Header: Title left + Preset segmented control + Scan button right (responsive wrap!)
+    // Clean Page Header: Title left + Preset segmented control + Databases button + Scan button right
     let avail_w = ui.available_width();
-    let wrap_presets = avail_w < 540.0;
+    let title_str = TweakCategory::Cleanup.title_for(lang);
+    let title_w = ui
+        .painter()
+        .layout_no_wrap(title_str.to_owned(), font_bold(26.0), palette.text_primary)
+        .size()
+        .x;
+    let scan_btn_w = if app.scan_progress.is_some() {
+        152.0_f32.min((avail_w - title_w - 16.0).max(96.0))
+    } else {
+        86.0
+    };
+    let db_btn_w = if avail_w < 540.0 { 72.0 } else { 88.0 };
+    let needed_inline = title_w + 18.0 + 276.0 + 8.0 + db_btn_w + 8.0 + scan_btn_w;
+    let wrap_presets = avail_w < needed_inline;
     let (hdr_rect, _) =
         ui.allocate_exact_size(egui::vec2(avail_w, 36.0), egui::Sense::hover());
 
-    let scan_btn_w = if app.scan_progress.is_some() {
-        164.0
-    } else {
-        96.0
-    };
     let scan_btn_h = 30.0;
+    let ctrl_rect = if wrap_presets {
+        ui.add_space(6.0);
+        ui.allocate_exact_size(egui::vec2(avail_w, scan_btn_h), egui::Sense::hover())
+            .0
+    } else {
+        hdr_rect
+    };
+
     let scan_btn_rect = Rect::from_min_size(
         egui::pos2(
-            hdr_rect.right() - scan_btn_w,
-            hdr_rect.center().y - scan_btn_h * 0.5,
+            ctrl_rect.right() - scan_btn_w,
+            ctrl_rect.center().y - scan_btn_h * 0.5,
         ),
         egui::vec2(scan_btn_w, scan_btn_h),
     );
+    let db_btn_rect = Rect::from_min_size(
+        egui::pos2(
+            scan_btn_rect.left() - 8.0 - db_btn_w,
+            ctrl_rect.center().y - scan_btn_h * 0.5,
+        ),
+        egui::vec2(db_btn_w, scan_btn_h),
+    );
 
-    let preset_total_w = 294.0_f32.min((scan_btn_rect.left() - hdr_rect.left() - 120.0).max(240.0));
+    let preset_total_w = if wrap_presets {
+        (db_btn_rect.left() - ctrl_rect.left() - 8.0).clamp(168.0, 294.0)
+    } else {
+        282.0_f32.min((db_btn_rect.left() - hdr_rect.left() - title_w - 22.0).max(198.0))
+    };
 
-    ui.painter().text(
-        egui::pos2(hdr_rect.left(), hdr_rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        TweakCategory::Cleanup.title_for(lang),
+    let title_max_w = if wrap_presets {
+        avail_w.max(60.0)
+    } else {
+        (db_btn_rect.left() - hdr_rect.left() - preset_total_w - 16.0).max(60.0)
+    };
+    let title_g = layout_single_line_ellipsis(
+        ui.painter(),
+        title_str,
         font_bold(26.0),
+        palette.text_primary,
+        title_max_w,
+    );
+    ui.painter().galley(
+        egui::pos2(hdr_rect.left(), hdr_rect.center().y - title_g.size().y * 0.5),
+        title_g,
         palette.text_primary,
     );
 
-    if !wrap_presets {
-        let preset_rect = Rect::from_min_size(
-            egui::pos2(
-                scan_btn_rect.left() - 8.0 - preset_total_w,
-                hdr_rect.center().y - scan_btn_h * 0.5,
+    // Preset pills always sit directly beside the Databases & Scan buttons
+    let preset_rect = Rect::from_min_size(
+        egui::pos2(
+            if wrap_presets {
+                ctrl_rect.left()
+            } else {
+                db_btn_rect.left() - 8.0 - preset_total_w
+            },
+            ctrl_rect.center().y - scan_btn_h * 0.5,
+        ),
+        egui::vec2(preset_total_w, scan_btn_h),
+    );
+    render_preset_pills(app, ui, preset_rect, palette, lang, next_hovered);
+
+    // Databases button (FluentCleaner-style Winapp2 / Winapp3 / Winsys2 / Custom .ini manager!)
+    let active_db_count = app
+        .cleanup_db_summaries
+        .iter()
+        .filter(|s| s.installed && s.enabled)
+        .count();
+    let db_resp = ui
+        .interact(
+            db_btn_rect,
+            ui.make_persistent_id("hdr_cleanup_dbs_btn"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let db_hov_t = ui.ctx().animate_bool_with_time(
+        ui.make_persistent_id("db_btn_hov"),
+        db_resp.hovered(),
+        0.12,
+    );
+    let db_bg = if active_db_count > 0 {
+        lerp_color(
+            Color32::from_rgba_unmultiplied(
+                palette.accent.r(),
+                palette.accent.g(),
+                palette.accent.b(),
+                24,
             ),
-            egui::vec2(preset_total_w, scan_btn_h),
-        );
-        render_preset_pills(app, ui, preset_rect, palette, lang, next_hovered);
+            palette.bg_row_hover,
+            db_hov_t,
+        )
+    } else {
+        lerp_color(palette.bg_card, palette.bg_row_hover, db_hov_t)
+    };
+    let db_border = if active_db_count > 0 {
+        lerp_color(palette.accent, palette.accent_hover, db_hov_t)
+    } else {
+        lerp_color(palette.border, palette.accent, db_hov_t)
+    };
+    ui.painter()
+        .rect_filled(db_btn_rect, CornerRadius::same(8), db_bg);
+    ui.painter().rect_stroke(
+        db_btn_rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, db_border),
+        StrokeKind::Inside,
+    );
+    let db_col = if active_db_count > 0 {
+        palette.accent_hover
+    } else {
+        lerp_color(palette.text_primary, palette.accent_hover, db_hov_t * 0.6)
+    };
+    let db_lbl = if active_db_count > 0 {
+        format!("{} ({active_db_count})", tr(lang, "Базы", "DBs"))
+    } else {
+        tr(lang, "Базы", "DBs").to_string()
+    };
+    let db_g = layout_single_line_ellipsis(
+        ui.painter(),
+        &db_lbl,
+        font_semibold(12.2),
+        db_col,
+        (db_btn_rect.width() - 24.0).max(24.0),
+    );
+    let db_group_w = 13.0 + 5.0 + db_g.size().x;
+    let db_left = db_btn_rect.center().x - db_group_w * 0.5;
+    icons::paint_database_icon(
+        ui.painter(),
+        egui::pos2(db_left + 6.5, db_btn_rect.center().y),
+        13.0,
+        db_col,
+    );
+    ui.painter().galley(
+        egui::pos2(db_left + 18.0, db_btn_rect.center().y - db_g.size().y * 0.5),
+        db_g,
+        db_col,
+    );
+    if db_resp.hovered() {
+        let total_rules: usize = app
+            .cleanup_db_summaries
+            .iter()
+            .filter(|s| s.installed && s.enabled)
+            .map(|s| s.entry_count)
+            .sum();
+        let detail = if active_db_count > 0 {
+            Some(match lang {
+                Language::Ru => format!("Активно баз: {active_db_count} ({total_rules} правил)"),
+                Language::En => format!("Active databases: {active_db_count} ({total_rules} rules)"),
+            })
+        } else {
+            None
+        };
+        *next_hovered = Some(HoverInfo {
+            title: tr(lang, "База данных", "Databases").to_string(),
+            description: tr(
+                lang,
+                "Официальная база Winapp2.ini (4 000+ правил, CC-BY-SA-4.0) уже встроена и обновляется внутри .exe. Также можно подключить Winapp3 (экспериментальный), Winsys2 и собственные .ini файлы.",
+                "Official Winapp2.ini (4,000+ rules, CC-BY-SA-4.0) is pre-bundled and updates inside the .exe. You can also toggle Winapp3 (experimental), Winsys2, and custom .ini packs.",
+            )
+            .to_string(),
+            warning: None,
+            risk: RiskLevel::Safe,
+            deletion_safety: None,
+            cyber_verdict: None,
+            detail,
+        });
+    }
+    if db_resp.clicked() {
+        app.show_cleanup_dbs_modal = true;
     }
 
     // Scan button (fills with animated progress + sheen during scan, matching Apply button!)
@@ -1565,6 +1940,8 @@ pub fn render(
                 .to_string(),
                 warning: None,
                 risk: RiskLevel::Safe,
+                deletion_safety: None,
+                cyber_verdict: None,
                 detail: Some(detail),
             });
         }
@@ -1639,21 +2016,14 @@ pub fn render(
                 .to_string(),
                 warning: None,
                 risk: RiskLevel::Safe,
+                deletion_safety: None,
+                cyber_verdict: None,
                 detail: None,
             });
         }
         if can_scan && scan_resp.clicked() {
             trigger_rescan = true;
         }
-    }
-
-    if wrap_presets {
-        ui.add_space(6.0);
-        let (pr_rect, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width().min(320.0), scan_btn_h),
-            egui::Sense::hover(),
-        );
-        render_preset_pills(app, ui, pr_rect, palette, lang, next_hovered);
     }
 
     ui.add_space(4.0);
@@ -1684,6 +2054,13 @@ pub fn render(
                 Language::En => s.push_str(&format!(" • registry: {total_registry_count}")),
             }
         }
+        if big_savers_found_bytes > 0 {
+            let bs_s = format_bytes_lang(big_savers_found_bytes, lang);
+            match lang {
+                Language::Ru => s.push_str(&format!(" • +{bs_s} резервы")),
+                Language::En => s.push_str(&format!(" • +{bs_s} review")),
+            }
+        }
         if total_selected > 0 {
             let sel_s = if selected_bytes > 0 {
                 format!(
@@ -1702,7 +2079,7 @@ pub fn render(
         s
     };
 
-    let (sub_rect, _) =
+    let (sub_rect, sub_resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::hover());
     let sub_galley = layout_single_line_ellipsis(
         ui.painter(),
@@ -1711,11 +2088,20 @@ pub fn render(
         palette.text_secondary,
         sub_rect.width(),
     );
+    let sub_truncated = ui
+        .painter()
+        .layout_no_wrap(subtitle_text.clone(), font_regular(13.0), palette.text_secondary)
+        .size()
+        .x
+        > sub_rect.width();
     ui.painter().galley(
         egui::pos2(sub_rect.left(), sub_rect.center().y - sub_galley.size().y * 0.5),
         sub_galley,
         palette.text_secondary,
     );
+    if sub_truncated {
+        sub_resp.on_hover_text(&subtitle_text);
+    }
 
     ui.add_space(14.0);
 
@@ -1755,6 +2141,18 @@ pub fn render(
         })
         .collect();
     sort_section_ids(app, &mut visible_apps);
+
+    let mut visible_big_savers: Vec<&'static str> = big_savers_all
+        .iter()
+        .copied()
+        .filter(|id| {
+            app.meta_cache
+                .get(id)
+                .map(|m| is_meta_visible(app, m, &query))
+                .unwrap_or(false)
+        })
+        .collect();
+    sort_section_ids(app, &mut visible_big_savers);
 
     let mut visible_registry: Vec<&'static str> = registry_all
         .iter()
@@ -1799,6 +2197,7 @@ pub fn render(
                 &mut open_folder_target,
                 &mut quick_clean_target,
                 &mut inspect_reg_target,
+                &mut revert_target,
                 next_hovered,
             );
             app.system_card_open = sys_open;
@@ -1841,6 +2240,7 @@ pub fn render(
                 &mut open_folder_target,
                 &mut quick_clean_target,
                 &mut inspect_reg_target,
+                &mut revert_target,
                 next_hovered,
             );
             app.internet_card_open = net_open;
@@ -1883,11 +2283,177 @@ pub fn render(
                 &mut open_folder_target,
                 &mut quick_clean_target,
                 &mut inspect_reg_target,
+                &mut revert_target,
                 next_hovered,
             );
             app.apps_card_open = apps_open;
 
             ui.add_space(14.0);
+
+            // Card 3.5: Roomy-inspired Large Space Savers ("На ваше усмотрение" — manual opt-in only!)
+            if !visible_big_savers.is_empty() || query.is_empty() {
+                let bs_bytes = section_bytes(app, &visible_big_savers);
+                egui::Frame::new()
+                    .fill(palette.bg_card)
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                    .corner_radius(CornerRadius::same(11))
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+
+                        let hdr_w = ui.available_width();
+                        let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
+                            egui::vec2(hdr_w, 28.0),
+                            egui::Sense::click(),
+                        );
+                        let hdr_resp = hdr_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if hdr_resp.clicked() {
+                            app.big_savers_card_open = !app.big_savers_card_open;
+                        }
+                        icons::paint_chevron(
+                            ui.painter(),
+                            egui::pos2(hdr_rect.left() + 8.0, hdr_rect.center().y),
+                            app.big_savers_card_open,
+                            palette.text_muted,
+                        );
+
+                        let pill_txt = tr(lang, "На ваше усмотрение", "Review first");
+                        let pill_g = ui.painter().layout_no_wrap(
+                            pill_txt.to_owned(),
+                            font_semibold(10.8),
+                            palette.warning,
+                        );
+                        let pill_w = pill_g.size().x + 14.0;
+                        let pill_rect = Rect::from_min_size(
+                            egui::pos2(hdr_rect.right() - pill_w, hdr_rect.center().y - 10.0),
+                            egui::vec2(pill_w, 20.0),
+                        );
+                        ui.painter().rect_filled(
+                            pill_rect,
+                            CornerRadius::same(6),
+                            Color32::from_rgba_unmultiplied(
+                                palette.warning.r(),
+                                palette.warning.g(),
+                                palette.warning.b(),
+                                28,
+                            ),
+                        );
+                        ui.painter().galley(
+                            egui::pos2(
+                                pill_rect.center().x - pill_g.size().x * 0.5,
+                                pill_rect.center().y - pill_g.size().y * 0.5,
+                            ),
+                            pill_g,
+                            palette.warning,
+                        );
+
+                        let bs_lbl = if bs_bytes > 0 {
+                            format_bytes_lang(bs_bytes, lang)
+                        } else {
+                            String::new()
+                        };
+                        let bs_lbl_w = if bs_lbl.is_empty() {
+                            0.0
+                        } else {
+                            ui.painter()
+                                .layout_no_wrap(bs_lbl.clone(), font_semibold(12.0), palette.warning)
+                                .size()
+                                .x
+                                + 10.0
+                        };
+                        let title_max = (pill_rect.left() - hdr_rect.left() - 34.0 - bs_lbl_w).max(40.0);
+                        let bs_title = tr(lang, "Крупные резервы", "Large Space Savers");
+                        let tg = layout_single_line_ellipsis(
+                            ui.painter(),
+                            bs_title,
+                            font_semibold(13.5),
+                            palette.text_primary,
+                            title_max,
+                        );
+                        let tw = tg.size().x;
+                        ui.painter().galley(
+                            egui::pos2(hdr_rect.left() + 24.0, hdr_rect.center().y - tg.size().y * 0.5),
+                            tg,
+                            palette.text_primary,
+                        );
+                        if !bs_lbl.is_empty() {
+                            let bg = layout_single_line_ellipsis(
+                                ui.painter(),
+                                &bs_lbl,
+                                font_semibold(12.0),
+                                palette.warning,
+                                (pill_rect.left() - (hdr_rect.left() + 24.0 + tw + 10.0) - 8.0).max(24.0),
+                            );
+                            ui.painter().galley(
+                                egui::pos2(
+                                    hdr_rect.left() + 24.0 + tw + 10.0,
+                                    hdr_rect.center().y - bg.size().y * 0.5,
+                                ),
+                                bg,
+                                palette.warning,
+                            );
+                        }
+
+                        if hdr_resp.hovered() {
+                            *next_hovered = Some(HoverInfo {
+                                title: bs_title.to_string(),
+                                description: tr(
+                                    lang,
+                                    "Крупные резервы места (идея Roomy): файл гибернации hiberfil.sys, давно не запускаемые игры Steam и забытые папки AppData. Никогда не отмечаются пресетами автоматически — выбирайте только вручную.",
+                                    "Large optional space savers (Roomy-style): hiberfil.sys hibernation file, unplayed Steam games, and stale AppData leftovers. Never auto-selected by presets — opt-in only.",
+                                )
+                                .to_string(),
+                                warning: None,
+                                risk: RiskLevel::Caution,
+                                deletion_safety: None,
+                                cyber_verdict: None,
+                                detail: None,
+                            });
+                        }
+
+                        if !app.big_savers_card_open {
+                            return;
+                        }
+
+                        ui.add_space(6.0);
+                        paint_hairline_divider(ui, palette);
+                        ui.add_space(4.0);
+
+                        if visible_big_savers.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(tr(
+                                    lang,
+                                    "Дополнительные крупные резервы не найдены.",
+                                    "No additional large space savers detected.",
+                                ))
+                                .font(font_regular(12.5))
+                                .color(palette.text_muted),
+                            );
+                            return;
+                        }
+
+                        for (idx, &id) in visible_big_savers.iter().enumerate() {
+                            render_cleanup_row(
+                                app,
+                                ui,
+                                palette,
+                                lang,
+                                id,
+                                &mut open_folder_target,
+                                &mut quick_clean_target,
+                                &mut inspect_reg_target,
+                                &mut revert_target,
+                                next_hovered,
+                            );
+                            if idx + 1 < visible_big_savers.len() {
+                                paint_hairline_divider(ui, palette);
+                            }
+                        }
+                    });
+
+                ui.add_space(14.0);
+            }
 
             // Card 3: Registry Cleanup (with built-in single-slot Restore Backup button!)
             if !visible_registry.is_empty() || query.is_empty() {
@@ -1933,10 +2499,20 @@ pub fn render(
                             hdr_rect.max,
                         );
 
+                        let compact_reg_restore = hdr_w < 490.0;
+                        let restore_btn_w = if compact_reg_restore { 82.0 } else { 134.0 };
+                        let restore_btn_label = if compact_reg_restore {
+                            tr(lang, "Откат", "Undo")
+                        } else {
+                            tr(lang, "Откатить бэкап", "Restore backup")
+                        };
                         let restore_btn_rect = if backup_snapshot.is_some() {
                             Some(Rect::from_min_size(
-                                egui::pos2(sa_rect.left() - 12.0 - 134.0, hdr_rect.top() + 1.0),
-                                egui::vec2(134.0, 26.0),
+                                egui::pos2(
+                                    sa_rect.left() - 10.0 - restore_btn_w,
+                                    hdr_rect.top() + 1.0,
+                                ),
+                                egui::vec2(restore_btn_w, 26.0),
                             ))
                         } else {
                             None
@@ -2026,8 +2602,8 @@ pub fn render(
                                 warning: Some(
                                     tr(
                                         lang,
-                                        "Перед очисткой автоматически сохраняется встроенный бэкап реестра.",
-                                        "A built-in registry backup is saved automatically before cleanup.",
+                                        "Очистка реестра удаляет лишь устаревшие ссылки и хвосты удалённых программ — она не ускоряет работу Windows. Перед очисткой автоматически сохраняется встроенный бэкап.",
+                                        "Registry cleanup removes only outdated links and leftover references — it does not speed up Windows. A built-in backup is saved automatically before cleanup.",
                                     )
                                     .to_string(),
                                 ),
@@ -2036,6 +2612,8 @@ pub fn render(
                                 } else {
                                     RiskLevel::Caution
                                 },
+                                deletion_safety: None,
+                                cyber_verdict: None,
                                 detail: None,
                             });
                         }
@@ -2082,10 +2660,35 @@ pub fn render(
                         );
 
                         let title_text = tr(lang, "Реестр", "Registry");
-                        let title_galley = ui.painter().layout_no_wrap(
-                            title_text.to_owned(),
+                        let reg_badge = if reg_total_count > 0 {
+                            format!(
+                                "{reg_total_count} {} • {}",
+                                tr(lang, "шт.", "items"),
+                                format_bytes_lang(reg_total_bytes, lang)
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let reg_badge_w = if reg_badge.is_empty() {
+                            0.0
+                        } else {
+                            ui.painter()
+                                .layout_no_wrap(
+                                    reg_badge.clone(),
+                                    font_semibold(12.0),
+                                    palette.accent_hover,
+                                )
+                                .size()
+                                .x
+                                + 10.0
+                        };
+                        let reg_title_max = (toggle_rect.width() - 28.0 - reg_badge_w).max(40.0);
+                        let title_galley = layout_single_line_ellipsis(
+                            ui.painter(),
+                            title_text,
                             font_semibold(13.5),
                             palette.text_primary,
+                            reg_title_max,
                         );
                         let title_w = title_galley.size().x;
                         ui.painter().galley(
@@ -2097,20 +2700,23 @@ pub fn render(
                             palette.text_primary,
                         );
 
-                        if reg_total_count > 0 {
-                            let badge = format!(
-                                "{reg_total_count} {} • {}",
-                                tr(lang, "шт.", "items"),
-                                format_bytes_lang(reg_total_bytes, lang)
+                        if !reg_badge.is_empty() {
+                            let badge_max = (toggle_rect.right()
+                                - (toggle_rect.left() + 24.0 + title_w + 10.0))
+                                .max(24.0);
+                            let bg = layout_single_line_ellipsis(
+                                ui.painter(),
+                                &reg_badge,
+                                font_semibold(12.0),
+                                palette.accent_hover,
+                                badge_max,
                             );
-                            ui.painter().text(
+                            ui.painter().galley(
                                 egui::pos2(
                                     toggle_rect.left() + 24.0 + title_w + 10.0,
-                                    toggle_rect.center().y,
+                                    toggle_rect.center().y - bg.size().y * 0.5,
                                 ),
-                                egui::Align2::LEFT_CENTER,
-                                badge,
-                                font_semibold(12.0),
+                                bg,
                                 palette.accent_hover,
                             );
                         }
@@ -2169,7 +2775,7 @@ pub fn render(
                             ui.painter().text(
                                 egui::pos2(rb_rect.left() + 26.0, rb_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                tr(lang, "Откатить бэкап", "Restore backup"),
+                                restore_btn_label,
                                 font_semibold(11.5),
                                 rb_col,
                             );
@@ -2199,6 +2805,8 @@ pub fn render(
                                     .to_string(),
                                     warning: None,
                                     risk: RiskLevel::Safe,
+                                    deletion_safety: None,
+                                    cyber_verdict: None,
                                     detail: Some(detail),
                                 });
                             }
@@ -2225,6 +2833,7 @@ pub fn render(
                                 &mut open_folder_target,
                                 &mut quick_clean_target,
                                 &mut inspect_reg_target,
+                                &mut revert_target,
                                 next_hovered,
                             );
                             if idx + 1 < visible_registry.len() {
@@ -2455,8 +3064,13 @@ pub fn render(
                                 row_resp
                             };
                             if row_resp.hovered() {
-                                *next_hovered =
-                                    Some(hover_info_for_tweak(&meta, status.as_ref(), lang, None));
+                                *next_hovered = Some(hover_info_for_tweak(
+                                    &meta,
+                                    status.as_ref(),
+                                    lang,
+                                    None,
+                                    None,
+                                ));
                             }
                             if can_toggle && row_resp.clicked() {
                                 if is_checked {
@@ -2578,6 +3192,8 @@ pub fn render(
                                         .to_string(),
                                     ),
                                     risk: RiskLevel::Safe,
+                                    deletion_safety: None,
+                                    cyber_verdict: None,
                                     detail: None,
                                 });
                             }
@@ -2768,5 +3384,547 @@ pub fn render(
     }
     if trigger_restore_backup {
         app.start_restore_registry_backup(ui.ctx());
+    }
+}
+
+/// FluentCleaner-inspired portable "База данных" modal for bundled/updatable Winapp2,
+/// experimental Winapp3, Winsys2, and custom `.ini` rulesets — stored zstd-compressed inside the `.exe`.
+pub fn render_databases_modal(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePalette) {
+    if !app.show_cleanup_dbs_modal {
+        return;
+    }
+    let lang = app.config.language;
+    let screen = ctx.screen_rect();
+    let (modal_w, modal_h) = fit_modal_size(screen, 560.0, 560.0, 320.0, 280.0);
+    let inner_w = (modal_w - 36.0).max(240.0);
+
+    let mut close_clicked = false;
+    let mut check_all_clicked = false;
+    let mut check_target: Option<CleanupDbKind> = None;
+    let mut install_staged_target: Option<CleanupDbKind> = None;
+    let mut download_target: Option<CleanupDbKind> = None;
+    let mut import_custom_clicked = false;
+    let mut toggle_target: Option<(CleanupDbKind, bool)> = None;
+    let mut remove_target: Option<CleanupDbKind> = None;
+
+    let mut is_open = true;
+    egui::Window::new(tr(lang, "База данных", "Databases"))
+        .id(egui::Id::new("cleanup_databases_modal"))
+        .open(&mut is_open)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size(egui::vec2(modal_w, modal_h))
+        .constrain_to(screen.shrink(12.0))
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .frame(
+            egui::Frame::new()
+                .fill(palette.bg_card)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(18)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(inner_w);
+            let any_db_busy =
+                !app.cleanup_db_busy.is_empty() || !app.cleanup_db_checking.is_empty();
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let chk_all_lbl = if !app.cleanup_db_checking.is_empty() {
+                        tr(lang, "Проверка...", "Checking...")
+                    } else {
+                        tr(lang, "Проверить обновления", "Check updates")
+                    };
+                    let chk_btn = ui
+                        .add_enabled(
+                            !any_db_busy,
+                            egui::Button::new(
+                                RichText::new(chk_all_lbl)
+                                    .font(font_semibold(11.3))
+                                    .color(palette.text_primary),
+                            )
+                            .fill(palette.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, palette.border))
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(egui::vec2(142.0, 26.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if chk_btn.clicked() {
+                        check_all_clicked = true;
+                    }
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(
+                                    lang,
+                                    "Базы расширяют встроенные пункты чистки без лишних строк. Winapp2 (CC-BY-SA-4.0) уже встроена.",
+                                    "Databases enrich built-in cleanup items directly. Winapp2 (CC-BY-SA-4.0) is pre-bundled.",
+                                ))
+                                .font(font_regular(11.5))
+                                .color(palette.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+            });
+            ui.add_space(10.0);
+
+            let summaries = app.cleanup_db_summaries.clone();
+            let scroll_h = (modal_h - 154.0).max(160.0);
+            egui::ScrollArea::vertical()
+                .id_salt("cleanup_dbs_scroll")
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for sum in &summaries {
+                        let busy = app.cleanup_db_busy.contains(&sum.kind);
+                        let checking = app.cleanup_db_checking.contains(&sum.kind);
+                        let upd_state = app
+                            .cleanup_db_update_states
+                            .get(&sum.kind)
+                            .cloned()
+                            .unwrap_or(DbUpdateUiState::Unknown);
+                        let has_update = matches!(upd_state, DbUpdateUiState::Available { .. });
+                        let (title, badge_opt, desc) = match sum.kind {
+                            CleanupDbKind::Winapp2 => (
+                                "Winapp2",
+                                None,
+                                tr(
+                                    lang,
+                                    "Официальная база сообщества MoscaDotTo/Winapp2 (4 000+ правил). Автоматически дополняет пункты чистки.",
+                                    "Official MoscaDotTo/Winapp2 database (4,000+ rules). Automatically enriches cleanup items.",
+                                ),
+                            ),
+                            CleanupDbKind::Winapp2Extreme => (
+                                "Winapp3",
+                                Some((
+                                    tr(lang, "экспериментальный", "experimental"),
+                                    Color32::from_rgb(245, 109, 87),
+                                )),
+                                tr(
+                                    lang,
+                                    "Более агрессивные записи (Winapp3.ini) — используйте на свой страх и риск.",
+                                    "More aggressive entries (Winapp3.ini) — use at your own risk.",
+                                ),
+                            ),
+                            CleanupDbKind::Winsys2 => (
+                                "Winsys2",
+                                None,
+                                tr(
+                                    lang,
+                                    "Дополнительные обработчики очистки диска Windows (VolumeCaches). Встроенные обработчики не дублируются.",
+                                    "Supplementary Windows Disk Cleanup handlers (VolumeCaches). Built-in handlers are not duplicated.",
+                                ),
+                            ),
+                            CleanupDbKind::CustomIni => (
+                                tr(lang, "Пользовательские правила", "Custom rules"),
+                                None,
+                                tr(
+                                    lang,
+                                    "Путь к пользовательской базе данных (.ini)",
+                                    "Import your own Winapp2-format database (.ini)",
+                                ),
+                            ),
+                        };
+
+                        egui::Frame::new()
+                            .fill(palette.bg_canvas)
+                            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(12, 9))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(title)
+                                            .font(font_semibold(13.2))
+                                            .color(palette.text_primary),
+                                    );
+                                    if let Some((b_txt, b_col)) = badge_opt {
+                                        egui::Frame::new()
+                                            .fill(b_col)
+                                            .corner_radius(CornerRadius::same(5))
+                                            .inner_margin(Margin::symmetric(7, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(b_txt)
+                                                        .font(font_semibold(10.2))
+                                                        .color(Color32::WHITE),
+                                                );
+                                            });
+                                    }
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            // Animated pill toggle switch (shown for Winapp2, Winapp3, Winsys2, and loaded CustomIni)
+                                            let show_toggle = sum.kind != CleanupDbKind::CustomIni
+                                                || sum.installed;
+                                            if show_toggle {
+                                                let is_on = sum.installed && sum.enabled;
+                                                let (sw_rect, sw_resp) = ui.allocate_exact_size(
+                                                    egui::vec2(42.0, 22.0),
+                                                    if !busy && !checking {
+                                                        egui::Sense::click()
+                                                    } else {
+                                                        egui::Sense::hover()
+                                                    },
+                                                );
+                                                let sw_resp = if !busy && !checking {
+                                                    sw_resp.on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    )
+                                                } else {
+                                                    sw_resp
+                                                };
+                                                let on_t = ui.ctx().animate_bool_with_time(
+                                                    ui.make_persistent_id((
+                                                        "db_toggle_anim",
+                                                        sum.kind as u8,
+                                                    )),
+                                                    is_on,
+                                                    0.14,
+                                                );
+                                                let hov_t = ui.ctx().animate_bool_with_time(
+                                                    ui.make_persistent_id((
+                                                        "db_toggle_hov",
+                                                        sum.kind as u8,
+                                                    )),
+                                                    !busy && !checking && sw_resp.hovered(),
+                                                    0.10,
+                                                );
+                                                icons::paint_toggle_switch(
+                                                    ui.painter(),
+                                                    sw_rect,
+                                                    !busy && !checking,
+                                                    on_t,
+                                                    hov_t,
+                                                    palette,
+                                                );
+                                                if sw_resp.clicked() && !busy && !checking {
+                                                    if sum.installed {
+                                                        toggle_target =
+                                                            Some((sum.kind, !sum.enabled));
+                                                    } else {
+                                                        download_target = Some(sum.kind);
+                                                    }
+                                                }
+                                                let tip = if is_on {
+                                                    tr(lang, "Отключить базу", "Disable database")
+                                                } else if sum.installed {
+                                                    tr(lang, "Включить базу", "Enable database")
+                                                } else {
+                                                    tr(
+                                                        lang,
+                                                        "Скачать и включить базу",
+                                                        "Download and enable database",
+                                                    )
+                                                };
+                                                sw_resp.on_hover_text(tip);
+                                                ui.add_space(6.0);
+                                            }
+
+                                            let action_lbl = if busy {
+                                                tr(lang, "Загрузка...", "Loading...")
+                                            } else if checking {
+                                                tr(lang, "Проверка...", "Checking...")
+                                            } else if sum.kind == CleanupDbKind::CustomIni {
+                                                tr(lang, "Обзор...", "Browse...")
+                                            } else if !sum.installed {
+                                                tr(lang, "Скачать", "Download")
+                                            } else if has_update {
+                                                tr(lang, "Обновить", "Update")
+                                            } else {
+                                                tr(lang, "Проверить", "Check")
+                                            };
+                                            let btn_fill = if has_update && !busy && !checking {
+                                                palette.accent
+                                            } else {
+                                                palette.bg_elevated
+                                            };
+                                            let btn_fg = if has_update && !busy && !checking {
+                                                palette.accent_fg()
+                                            } else {
+                                                palette.text_primary
+                                            };
+                                            let btn_stroke = if has_update && !busy && !checking {
+                                                Stroke::new(1.0_f32, palette.accent_hover)
+                                            } else {
+                                                Stroke::new(1.0_f32, palette.border)
+                                            };
+                                            let btn = ui
+                                                .add_enabled(
+                                                    !busy && !checking,
+                                                    egui::Button::new(
+                                                        RichText::new(action_lbl)
+                                                            .font(font_semibold(11.5))
+                                                            .color(btn_fg),
+                                                    )
+                                                    .fill(btn_fill)
+                                                    .stroke(btn_stroke)
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .min_size(egui::vec2(84.0, 24.0)),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if btn.clicked() {
+                                                if sum.kind == CleanupDbKind::CustomIni {
+                                                    import_custom_clicked = true;
+                                                } else if !sum.installed {
+                                                    download_target = Some(sum.kind);
+                                                } else if has_update {
+                                                    install_staged_target = Some(sum.kind);
+                                                } else {
+                                                    check_target = Some(sum.kind);
+                                                }
+                                            }
+
+                                            // Vector trash-can delete button for downloaded/custom packs or Winapp2 updates
+                                            if sum.installed
+                                                && !sum.is_bundled
+                                                && !busy
+                                                && !checking
+                                            {
+                                                ui.add_space(4.0);
+                                                let (tr_rect, tr_resp) = ui.allocate_exact_size(
+                                                    egui::vec2(24.0, 24.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                let tr_resp = tr_resp.on_hover_cursor(
+                                                    egui::CursorIcon::PointingHand,
+                                                );
+                                                let tr_hov_t = ui.ctx().animate_bool_with_time(
+                                                    ui.make_persistent_id((
+                                                        "db_trash_hov",
+                                                        sum.kind as u8,
+                                                    )),
+                                                    tr_resp.hovered(),
+                                                    0.10,
+                                                );
+                                                let tr_bg = lerp_color(
+                                                    Color32::TRANSPARENT,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        239, 68, 68, 34,
+                                                    ),
+                                                    tr_hov_t,
+                                                );
+                                                ui.painter().rect_filled(
+                                                    tr_rect,
+                                                    CornerRadius::same(6),
+                                                    tr_bg,
+                                                );
+                                                let tr_col = lerp_color(
+                                                    palette.text_muted,
+                                                    Color32::from_rgb(239, 68, 68),
+                                                    tr_hov_t,
+                                                );
+                                                icons::paint_trash_icon(
+                                                    ui.painter(),
+                                                    tr_rect.center(),
+                                                    13.5,
+                                                    tr_col,
+                                                );
+                                                let rm_tip = if sum.kind == CleanupDbKind::Winapp2 {
+                                                    tr(
+                                                        lang,
+                                                        "Удалить скачанное обновление (вернуть встроенную Winapp2)",
+                                                        "Delete downloaded update (revert to bundled Winapp2)",
+                                                    )
+                                                } else {
+                                                    tr(
+                                                        lang,
+                                                        "Удалить базу из программы",
+                                                        "Delete database from embedded storage",
+                                                    )
+                                                };
+                                                if tr_resp.on_hover_text(rm_tip).clicked() {
+                                                    remove_target = Some(sum.kind);
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+
+                                ui.add_space(2.0);
+                                let (status_line, status_color) = if sum.installed {
+                                    let sz = format_bytes_lang(sum.raw_bytes as u64, lang);
+                                    let origin = if sum.is_bundled {
+                                        tr(lang, "встроена", "bundled")
+                                    } else {
+                                        tr(lang, "обновлена", "updated")
+                                    };
+                                    match &upd_state {
+                                        DbUpdateUiState::Available {
+                                            remote_date,
+                                            remote_entries,
+                                            ..
+                                        } => (
+                                            match lang {
+                                                Language::Ru => format!(
+                                                    "Доступно обновление: {remote_date} ({remote_entries} записей) • сейчас: {}",
+                                                    sum.updated_at
+                                                ),
+                                                Language::En => format!(
+                                                    "Update available: {remote_date} ({remote_entries} entries) • current: {}",
+                                                    sum.updated_at
+                                                ),
+                                            },
+                                            palette.accent_hover,
+                                        ),
+                                        DbUpdateUiState::Error(err) => (
+                                            match lang {
+                                                Language::Ru => {
+                                                    format!("Ошибка проверки: {err}")
+                                                }
+                                                Language::En => format!("Check failed: {err}"),
+                                            },
+                                            Color32::from_rgb(245, 130, 95),
+                                        ),
+                                        DbUpdateUiState::UpToDate => (
+                                            match lang {
+                                                Language::Ru => format!(
+                                                    "{} записей • {sz} • {} ({origin}) • актуальна",
+                                                    sum.entry_count, sum.updated_at
+                                                ),
+                                                Language::En => format!(
+                                                    "{} entries • {sz} • {} ({origin}) • up to date",
+                                                    sum.entry_count, sum.updated_at
+                                                ),
+                                            },
+                                            Color32::from_rgb(74, 210, 149),
+                                        ),
+                                        DbUpdateUiState::Unknown => (
+                                            match lang {
+                                                Language::Ru => format!(
+                                                    "{} записей • {sz} • {} ({origin})",
+                                                    sum.entry_count, sum.updated_at
+                                                ),
+                                                Language::En => format!(
+                                                    "{} entries • {sz} • {} ({origin})",
+                                                    sum.entry_count, sum.updated_at
+                                                ),
+                                            },
+                                            if sum.enabled {
+                                                palette.accent_hover
+                                            } else {
+                                                palette.text_muted
+                                            },
+                                        ),
+                                    }
+                                } else {
+                                    (
+                                        tr(lang, "Не загружено", "Not downloaded").to_string(),
+                                        palette.text_muted,
+                                    )
+                                };
+                                ui.label(
+                                    RichText::new(status_line)
+                                        .font(font_semibold(11.0))
+                                        .color(status_color),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(desc)
+                                        .font(font_regular(11.1))
+                                        .color(palette.text_secondary),
+                                );
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+
+            ui.add_space(8.0);
+            let comp_bytes = cleanup_dbs_compressed_bytes();
+            let foot_info = match (storage_backend(), comp_bytes > 0, lang) {
+                (StorageBackend::EmbeddedExeStream, true, Language::Ru) => format!(
+                    "Портативно: Winapp2 встроена, обновления сжаты внутри .exe ({}).",
+                    format_bytes_lang(comp_bytes as u64, lang)
+                ),
+                (StorageBackend::EmbeddedExeStream, true, Language::En) => format!(
+                    "Portable: Winapp2 bundled, updates compressed inside .exe ({}).",
+                    format_bytes_lang(comp_bytes as u64, lang)
+                ),
+                (StorageBackend::EmbeddedExeStream, false, Language::Ru) => {
+                    "Портативно: Winapp2 встроена (CC-BY-SA-4.0), обновления хранятся в .exe."
+                        .to_string()
+                }
+                (StorageBackend::EmbeddedExeStream, false, Language::En) => {
+                    "Portable: Winapp2 bundled (CC-BY-SA-4.0), updates saved inside .exe."
+                        .to_string()
+                }
+                (StorageBackend::MemoryOnly, _, Language::Ru) => {
+                    "Том без NTFS: изменения действуют в памяти до закрытия программы.".to_string()
+                }
+                (StorageBackend::MemoryOnly, _, Language::En) => {
+                    "Non-NTFS volume: changes stay in RAM until exit.".to_string()
+                }
+            };
+
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let close_lbl = if app.cleanup_dbs_dirty {
+                        tr(lang, "Применить и скан", "Apply & Scan")
+                    } else {
+                        tr(lang, "Готово", "Done")
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(close_lbl)
+                                    .font(font_semibold(12.2))
+                                    .color(palette.accent_fg()),
+                            )
+                            .fill(palette.accent)
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(egui::vec2(104.0, 28.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        close_clicked = true;
+                    }
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(foot_info)
+                                    .font(font_regular(11.0))
+                                    .color(palette.text_muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+            });
+        });
+
+    if check_all_clicked {
+        app.start_check_all_cleanup_dbs(ctx);
+    }
+    if let Some(kind) = check_target {
+        app.start_check_cleanup_db(kind, ctx);
+    }
+    if let Some(kind) = install_staged_target {
+        app.install_staged_cleanup_db(kind);
+    }
+    if let Some(kind) = download_target {
+        app.start_download_cleanup_db(kind, ctx);
+    }
+    if import_custom_clicked {
+        app.start_import_custom_cleanup_ini(ctx);
+    }
+    if let Some((kind, en)) = toggle_target {
+        app.toggle_cleanup_db(kind, en);
+    }
+    if let Some(kind) = remove_target {
+        app.remove_cleanup_db(kind);
+    }
+    if !is_open || close_clicked {
+        app.show_cleanup_dbs_modal = false;
+        if app.cleanup_dbs_dirty {
+            app.cleanup_dbs_dirty = false;
+            app.start_scan(ctx);
+        }
     }
 }

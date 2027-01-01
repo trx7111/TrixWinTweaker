@@ -58,6 +58,58 @@ pub mod node_flags {
     pub const REPARSE_LINK: u16 = 0x0020;
     pub const RESIDENT: u16 = 0x0040;
     pub const WOF_COMPRESSED: u16 = 0x0080;
+    pub const STATE_SHIFT: u16 = 8;
+    pub const STATE_MASK: u16 = 0x0700;
+}
+
+/// Lifecycle state of a scanned file or folder encoded inside `FileNode.flags` (zero extra RAM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileNodeState {
+    #[default]
+    Active = 0,
+    RemovedFromSource = 1,
+    MovedToRecycleBin = 2,
+    PermanentlyDeleted = 3,
+    Unavailable = 4,
+    Unconfirmed = 5,
+}
+
+impl FileNodeState {
+    #[inline]
+    pub const fn from_bits(bits: u16) -> Self {
+        match bits {
+            1 => FileNodeState::RemovedFromSource,
+            2 => FileNodeState::MovedToRecycleBin,
+            3 => FileNodeState::PermanentlyDeleted,
+            4 => FileNodeState::Unavailable,
+            5 => FileNodeState::Unconfirmed,
+            _ => FileNodeState::Active,
+        }
+    }
+
+    pub const fn badge_label(self, lang: Language) -> Option<&'static str> {
+        match (self, lang) {
+            (FileNodeState::Active, _) => None,
+            (FileNodeState::RemovedFromSource, Language::Ru) => Some("[Убран]"),
+            (FileNodeState::RemovedFromSource, Language::En) => Some("[Removed]"),
+            (FileNodeState::MovedToRecycleBin, Language::Ru) => Some("[В Корзине]"),
+            (FileNodeState::MovedToRecycleBin, Language::En) => Some("[Recycled]"),
+            (FileNodeState::PermanentlyDeleted, Language::Ru) => Some("[Удалён]"),
+            (FileNodeState::PermanentlyDeleted, Language::En) => Some("[Deleted]"),
+            (FileNodeState::Unavailable, Language::Ru) => Some("[Недоступен]"),
+            (FileNodeState::Unavailable, Language::En) => Some("[Unavailable]"),
+            (FileNodeState::Unconfirmed, Language::Ru) => Some("[Не подтверждено]"),
+            (FileNodeState::Unconfirmed, Language::En) => Some("[Unconfirmed]"),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SubtreeDelta {
+    pub logical_bytes: u64,
+    pub physical_bytes: u64,
+    pub files: u32,
+    pub dirs: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -139,6 +191,22 @@ impl FileNode {
     #[inline]
     pub const fn is_wof_compressed(&self) -> bool {
         (self.flags & node_flags::WOF_COMPRESSED) != 0
+    }
+
+    #[inline]
+    pub const fn state(&self) -> FileNodeState {
+        FileNodeState::from_bits((self.flags & node_flags::STATE_MASK) >> node_flags::STATE_SHIFT)
+    }
+
+    #[inline]
+    pub fn set_state(&mut self, state: FileNodeState) {
+        self.flags =
+            (self.flags & !node_flags::STATE_MASK) | ((state as u16) << node_flags::STATE_SHIFT);
+    }
+
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        matches!(self.state(), FileNodeState::Active)
     }
 
     #[inline]
@@ -708,6 +776,21 @@ impl ExtRegistry {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScanProfile {
+    pub read_and_parse_ms: u64,
+    pub assemble_tree_ms: u64,
+    pub finalize_ms: u64,
+    pub total_ms: u64,
+    pub records_total: u64,
+    pub bytes_read: u64,
+    pub bitmap_used: bool,
+    pub estimated_ram_bytes: u64,
+    pub threads_used: usize,
+    pub chunk_bytes: usize,
+    pub media_type: crate::disk_analyzer::volumes::DriveMediaType,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScanSnapshot {
     pub target_label: String,
@@ -803,27 +886,87 @@ impl ScanSnapshot {
         out
     }
 
-    /// Zeroes out a deleted node and its descendants in place, updating ancestor totals & ext stats.
-    pub fn zero_out_subtree(&mut self, node_id: u32) {
+    /// Finds the `$Recycle.Bin` folder belonging to the same volume root as `node_id`, if present.
+    fn find_volume_recycle_bin(&self, node_id: u32) -> Option<(u32, u32)> {
+        let chain = self.ancestors(node_id);
+        let is_vol_root = |s: &str| {
+            let b = s.as_bytes();
+            b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+        };
+        let mut vol_root = *chain.first()?;
+        for &anc in &chain {
+            let nm = self.node_name(anc);
+            if is_vol_root(nm) {
+                vol_root = anc;
+            }
+        }
+        for &cid in self.node_children(vol_root) {
+            if let Some(cn) = self.nodes.get(cid as usize) {
+                if cn.is_dir() && self.node_name(cid).eq_ignore_ascii_case("$RECYCLE.BIN") {
+                    // Skip if the deleted node itself is already inside `$RECYCLE.BIN`
+                    if chain.contains(&cid) {
+                        return None;
+                    }
+                    return Some((vol_root, cid));
+                }
+            }
+        }
+        None
+    }
+
+    /// Updates a node's lifecycle state with physically accurate accounting:
+    /// - `Unconfirmed`: flags node without subtracting any bytes/counters.
+    /// - `MovedToRecycleBin`: moves size into `$RECYCLE.BIN` when present on the volume and NEVER
+    ///   increases `volume_free_bytes`.
+    /// - `PermanentlyDeleted`: zeroes subtree, updates ext stats/totals, and credits `volume_free_bytes`.
+    /// - `RemovedFromSource` / `Unavailable`: subtracts from source folder/totals without crediting `volume_free_bytes`.
+    pub fn apply_node_state(&mut self, node_id: u32, new_state: FileNodeState) -> SubtreeDelta {
         let idx = node_id as usize;
         if idx >= self.nodes.len() || node_id == 0 {
-            return;
+            return SubtreeDelta::default();
         }
-        let (delta_log, delta_phys, delta_files, delta_dirs, parent) = {
+        if new_state == FileNodeState::Active {
+            self.nodes[idx].set_state(FileNodeState::Active);
+            return SubtreeDelta::default();
+        }
+        if new_state == FileNodeState::Unconfirmed {
+            // File was not confirmed removed — keep all sizes and counters untouched!
+            self.nodes[idx].set_state(FileNodeState::Unconfirmed);
+            return SubtreeDelta::default();
+        }
+        if !self.nodes[idx].is_active() {
+            // Idempotent: sizes were already accounted for on a previous transition.
+            self.nodes[idx].set_state(new_state);
+            return SubtreeDelta::default();
+        }
+
+        let (delta, parent) = {
             let n = &self.nodes[idx];
-            if n.is_dir() {
-                (
-                    n.logical_size,
-                    n.physical_size,
-                    n.file_count,
-                    n.dir_count.saturating_add(1),
-                    n.parent,
-                )
+            let d = if n.is_dir() {
+                SubtreeDelta {
+                    logical_bytes: n.logical_size,
+                    physical_bytes: n.physical_size,
+                    files: n.file_count,
+                    dirs: n.dir_count.saturating_add(1),
+                }
             } else {
                 let fc = if n.logical_size > 0 || n.physical_size > 0 { 1 } else { 0 };
-                (n.logical_size, n.physical_size, fc, 0, n.parent)
-            }
+                SubtreeDelta {
+                    logical_bytes: n.logical_size,
+                    physical_bytes: n.physical_size,
+                    files: fc,
+                    dirs: 0,
+                }
+            };
+            (d, n.parent)
         };
+
+        let recycle_bin_target = if new_state == FileNodeState::MovedToRecycleBin {
+            self.find_volume_recycle_bin(node_id)
+        } else {
+            None
+        };
+        let keep_ext_and_volume_totals = recycle_bin_target.is_some();
 
         let mut stack = vec![node_id];
         while let Some(cur) = stack.pop() {
@@ -846,6 +989,7 @@ impl ScanSnapshot {
                 n.physical_size = 0;
                 n.file_count = 0;
                 n.dir_count = 0;
+                n.set_state(new_state);
                 info
             };
             if is_dir {
@@ -854,7 +998,7 @@ impl ScanSnapshot {
                         stack.push(cid);
                     }
                 }
-            } else if !is_hl {
+            } else if !is_hl && !keep_ext_and_volume_totals {
                 if let Some(st) = self.ext_stats.get_mut(ext_id as usize) {
                     st.physical_bytes = st.physical_bytes.saturating_sub(psz);
                     st.logical_bytes = st.logical_bytes.saturating_sub(lsz);
@@ -867,18 +1011,487 @@ impl ScanSnapshot {
         let mut guard = 0usize;
         while p != NO_NODE && (p as usize) < self.nodes.len() && guard < 512 {
             let pn = &mut self.nodes[p as usize];
-            pn.logical_size = pn.logical_size.saturating_sub(delta_log);
-            pn.physical_size = pn.physical_size.saturating_sub(delta_phys);
-            pn.file_count = pn.file_count.saturating_sub(delta_files);
-            pn.dir_count = pn.dir_count.saturating_sub(delta_dirs);
+            pn.logical_size = pn.logical_size.saturating_sub(delta.logical_bytes);
+            pn.physical_size = pn.physical_size.saturating_sub(delta.physical_bytes);
+            pn.file_count = pn.file_count.saturating_sub(delta.files);
+            pn.dir_count = pn.dir_count.saturating_sub(delta.dirs);
             if pn.parent == p {
                 break;
             }
             p = pn.parent;
             guard += 1;
         }
-        self.scanned_files = self.scanned_files.saturating_sub(delta_files as u64);
-        self.scanned_dirs = self.scanned_dirs.saturating_sub(delta_dirs as u64);
+
+        if let Some((_vol_root, rb_id)) = recycle_bin_target {
+            // Re-credit the recycled payload into `$RECYCLE.BIN` and its ancestors so total
+            // volume usage remains physically accurate while the source folder shrinks.
+            let mut cur = rb_id;
+            let mut g = 0usize;
+            while cur != NO_NODE && (cur as usize) < self.nodes.len() && g < 512 {
+                let cn = &mut self.nodes[cur as usize];
+                cn.logical_size = cn.logical_size.saturating_add(delta.logical_bytes);
+                cn.physical_size = cn.physical_size.saturating_add(delta.physical_bytes);
+                cn.file_count = cn.file_count.saturating_add(delta.files);
+                cn.dir_count = cn.dir_count.saturating_add(delta.dirs);
+                if cn.parent == cur {
+                    break;
+                }
+                cur = cn.parent;
+                g += 1;
+            }
+        } else {
+            self.scanned_files = self.scanned_files.saturating_sub(delta.files as u64);
+            self.scanned_dirs = self.scanned_dirs.saturating_sub(delta.dirs as u64);
+        }
+
+        if new_state == FileNodeState::PermanentlyDeleted {
+            let new_free = self.volume_free_bytes.saturating_add(delta.physical_bytes);
+            self.volume_free_bytes = if self.volume_total_bytes > 0 {
+                new_free.min(self.volume_total_bytes)
+            } else {
+                new_free
+            };
+        }
+
+        delta
+    }
+
+    /// Zeroes out a permanently deleted node and its descendants in place.
+    #[allow(dead_code)]
+    pub fn zero_out_subtree(&mut self, node_id: u32) {
+        let _ = self.apply_node_state(node_id, FileNodeState::PermanentlyDeleted);
+    }
+
+    /// Estimates heap RAM footprint of this snapshot's primary flat buffers.
+    pub fn estimated_ram_bytes(&self) -> u64 {
+        let nodes = self.nodes.capacity() * core::mem::size_of::<FileNode>();
+        let children = self.children.capacity() * core::mem::size_of::<u32>();
+        let strings = self.strings.data.capacity();
+        let exts = self.ext_stats.capacity() * core::mem::size_of::<ExtStat>();
+        (nodes + children + strings + exts) as u64
+    }
+
+    fn intern_ext_live(&mut self, name: &str, color_scheme: MapColorScheme) -> u16 {
+        let ext_lower = extract_ext_lower(name);
+        if let Some(pos) = self.ext_stats.iter().position(|e| e.ext == ext_lower) {
+            return pos as u16;
+        }
+        if self.ext_stats.len() >= (u16::MAX as usize) - 1 {
+            return 0;
+        }
+        let (category, _) = classify_ext(&ext_lower);
+        let id = self.ext_stats.len() as u16;
+        let color = palette_color_for_rank(id as usize, color_scheme);
+        self.ext_stats.push(ExtStat {
+            ext: ext_lower,
+            category,
+            color,
+            physical_bytes: 0,
+            logical_bytes: 0,
+            file_count: 0,
+        });
+        id
+    }
+
+    /// Resolves a relative backslash-separated path (e.g. `"Games\\Foo\\a.bin"`) from `root_node = 0`.
+    pub fn find_node_by_rel_path(&self, rel_path: &str) -> Option<u32> {
+        let trimmed = rel_path.trim().trim_matches(['\\', '/']);
+        if trimmed.is_empty() {
+            return Some(0);
+        }
+        let mut cur = 0u32;
+        for part in trimmed.split(['\\', '/']) {
+            if part.is_empty() {
+                continue;
+            }
+            let next = self
+                .node_children(cur)
+                .iter()
+                .copied()
+                .find(|&cid| self.node_name(cid).eq_ignore_ascii_case(part))?;
+            cur = next;
+        }
+        Some(cur)
+    }
+
+    /// Returns `true` if `node_id` itself or any ancestor is `$RECYCLE.BIN`.
+    pub fn is_node_under_recycle_bin(&self, node_id: u32) -> bool {
+        self.ancestors(node_id)
+            .into_iter()
+            .any(|anc| self.node_name(anc).eq_ignore_ascii_case("$RECYCLE.BIN"))
+    }
+
+    /// Detaches `child_id` from `parent_id`'s slice inside `self.children` without rebuilding the tree.
+    fn detach_child_from_parent(&mut self, parent_id: u32, child_id: u32) {
+        let Some(pn) = self.nodes.get_mut(parent_id as usize) else {
+            return;
+        };
+        let s = pn.children_start as usize;
+        let len = pn.children_len as usize;
+        let end = s.saturating_add(len);
+        if end > self.children.len() {
+            return;
+        }
+        if let Some(pos) = self.children[s..end].iter().position(|&c| c == child_id) {
+            if len > 1 {
+                self.children[s + pos] = self.children[end - 1];
+            }
+            pn.children_len = pn.children_len.saturating_sub(1);
+        }
+    }
+
+    /// Attaches `child_id` to `parent_id`'s slice in `self.children` (relocating to the tail when needed).
+    fn attach_child_to_parent(&mut self, parent_id: u32, child_id: u32) {
+        let Some((s, len)) = self
+            .nodes
+            .get(parent_id as usize)
+            .map(|p| (p.children_start as usize, p.children_len as usize))
+        else {
+            return;
+        };
+        let end = s.saturating_add(len);
+        if end <= self.children.len() && self.children[s..end].contains(&child_id) {
+            return;
+        }
+        let new_start = if end == self.children.len() {
+            self.children.push(child_id);
+            s
+        } else {
+            let ns = self.children.len();
+            if end <= self.children.len() {
+                self.children.extend_from_within(s..end);
+            }
+            self.children.push(child_id);
+            ns
+        };
+        if let Some(pn) = self.nodes.get_mut(parent_id as usize) {
+            pn.children_start = new_start as u32;
+            pn.children_len = (len + 1) as u32;
+        }
+        if let Some(cn) = self.nodes.get_mut(child_id as usize) {
+            cn.parent = parent_id;
+        }
+    }
+
+    fn sort_parent_children_by_phys(&mut self, parent_id: u32) {
+        let Some((s, len)) = self
+            .nodes
+            .get(parent_id as usize)
+            .map(|p| (p.children_start as usize, p.children_len as usize))
+        else {
+            return;
+        };
+        let end = s.saturating_add(len);
+        if len <= 1 || end > self.children.len() {
+            return;
+        }
+        let nodes = &self.nodes;
+        self.children[s..end].sort_unstable_by(|&a, &b| {
+            let pa = nodes.get(a as usize).map_or(0, |n| n.physical_size);
+            let pb = nodes.get(b as usize).map_or(0, |n| n.physical_size);
+            pb.cmp(&pa)
+        });
+    }
+
+    /// Incrementally inserts a newly created file or directory under `parent_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_live_child(
+        &mut self,
+        parent_id: u32,
+        name: &str,
+        is_dir: bool,
+        logical_size: u64,
+        physical_size: u64,
+        modified_unix: u32,
+        file_index: u64,
+        color_scheme: MapColorScheme,
+    ) -> Option<u32> {
+        if name.is_empty()
+            || (parent_id as usize) >= self.nodes.len()
+            || !self.nodes[parent_id as usize].is_dir()
+            || self.nodes.len() >= (u32::MAX as usize) - 16
+        {
+            return None;
+        }
+        // Avoid duplicating an active child with the exact same name under the same parent.
+        if let Some(&existing) = self
+            .node_children(parent_id)
+            .iter()
+            .find(|&&cid| self.nodes[cid as usize].is_active() && self.node_name(cid).eq_ignore_ascii_case(name))
+        {
+            if !is_dir {
+                self.update_live_file_size(existing, logical_size, physical_size, modified_unix);
+            }
+            return Some(existing);
+        }
+
+        let (name_off, name_len) = self.strings.push(name);
+        let ext_id = if is_dir {
+            0
+        } else {
+            self.intern_ext_live(name, color_scheme)
+        };
+
+        let nid = self.nodes.len() as u32;
+        self.nodes.push(FileNode {
+            parent: parent_id,
+            name_off,
+            name_len,
+            ext_id,
+            flags: if is_dir { node_flags::DIR } else { 0 },
+            logical_size: if is_dir { 0 } else { logical_size },
+            physical_size: if is_dir { 0 } else { physical_size },
+            modified_unix,
+            file_index,
+            ..Default::default()
+        });
+        self.attach_child_to_parent(parent_id, nid);
+        self.sort_parent_children_by_phys(parent_id);
+
+        let d_log = if is_dir { 0 } else { logical_size };
+        let d_phys = if is_dir { 0 } else { physical_size };
+        let d_files = u32::from(!is_dir);
+        let d_dirs = u32::from(is_dir);
+
+        if !is_dir {
+            if let Some(st) = self.ext_stats.get_mut(ext_id as usize) {
+                st.physical_bytes = st.physical_bytes.saturating_add(d_phys);
+                st.logical_bytes = st.logical_bytes.saturating_add(d_log);
+                st.file_count = st.file_count.saturating_add(1);
+            }
+        }
+        let mut p = parent_id;
+        let mut guard = 0usize;
+        while p != NO_NODE && (p as usize) < self.nodes.len() && guard < 512 {
+            let pn = &mut self.nodes[p as usize];
+            pn.logical_size = pn.logical_size.saturating_add(d_log);
+            pn.physical_size = pn.physical_size.saturating_add(d_phys);
+            pn.file_count = pn.file_count.saturating_add(d_files);
+            pn.dir_count = pn.dir_count.saturating_add(d_dirs);
+            if pn.parent == p {
+                break;
+            }
+            p = pn.parent;
+            guard += 1;
+        }
+        self.scanned_files = self.scanned_files.saturating_add(d_files as u64);
+        self.scanned_dirs = self.scanned_dirs.saturating_add(d_dirs as u64);
+        if d_phys > 0 {
+            self.volume_free_bytes = self.volume_free_bytes.saturating_sub(d_phys);
+        }
+        self.resort_ext_orders();
+        Some(nid)
+    }
+
+    /// Renames a live node in place, updating extension statistics when a file extension changes.
+    pub fn rename_live_node(&mut self, node_id: u32, new_name: &str, color_scheme: MapColorScheme) {
+        let idx = node_id as usize;
+        if idx >= self.nodes.len() || node_id == 0 || new_name.is_empty() {
+            return;
+        }
+        let (is_dir, is_active, is_hl, old_ext, lsz, psz) = {
+            let n = &self.nodes[idx];
+            (
+                n.is_dir(),
+                n.is_active(),
+                n.is_hardlink_dup(),
+                n.ext_id,
+                n.logical_size,
+                n.physical_size,
+            )
+        };
+        let (off, len) = self.strings.push(new_name);
+        self.nodes[idx].name_off = off;
+        self.nodes[idx].name_len = len;
+
+        if !is_dir && is_active && !is_hl {
+            let new_ext = self.intern_ext_live(new_name, color_scheme);
+            if new_ext != old_ext {
+                if let Some(old_st) = self.ext_stats.get_mut(old_ext as usize) {
+                    old_st.physical_bytes = old_st.physical_bytes.saturating_sub(psz);
+                    old_st.logical_bytes = old_st.logical_bytes.saturating_sub(lsz);
+                    old_st.file_count = old_st.file_count.saturating_sub(1);
+                }
+                if let Some(new_st) = self.ext_stats.get_mut(new_ext as usize) {
+                    new_st.physical_bytes = new_st.physical_bytes.saturating_add(psz);
+                    new_st.logical_bytes = new_st.logical_bytes.saturating_add(lsz);
+                    new_st.file_count = new_st.file_count.saturating_add(1);
+                }
+                self.nodes[idx].ext_id = new_ext;
+                self.resort_ext_orders();
+            }
+        }
+    }
+
+    /// Moves a live node to `new_parent` (or marks it `MovedToRecycleBin` when moved into `$RECYCLE.BIN`).
+    pub fn move_live_node(
+        &mut self,
+        node_id: u32,
+        new_parent: u32,
+        new_name: &str,
+        color_scheme: MapColorScheme,
+    ) -> bool {
+        let idx = node_id as usize;
+        if idx >= self.nodes.len() || (new_parent as usize) >= self.nodes.len() || node_id == 0 {
+            return false;
+        }
+        if !self.nodes[new_parent as usize].is_dir() {
+            return false;
+        }
+        // Moving into `$RECYCLE.BIN` preserves the struck-through entry at the original location
+        // while crediting `$RECYCLE.BIN` and keeping `volume_free_bytes` untouched.
+        if self.is_node_under_recycle_bin(new_parent) && !self.is_node_under_recycle_bin(node_id) {
+            self.apply_node_state(node_id, FileNodeState::MovedToRecycleBin);
+            return true;
+        }
+        // Cycle guard: never move a directory inside itself or its descendant.
+        if self.ancestors(new_parent).contains(&node_id) {
+            return false;
+        }
+        let old_parent = self.nodes[idx].parent;
+        if old_parent == new_parent {
+            if !new_name.is_empty() && !self.node_name(node_id).eq(new_name) {
+                self.rename_live_node(node_id, new_name, color_scheme);
+            }
+            return true;
+        }
+        let (d_log, d_phys, d_files, d_dirs) = {
+            let n = &self.nodes[idx];
+            if !n.is_active() {
+                (0, 0, 0, 0)
+            } else if n.is_dir() {
+                (n.logical_size, n.physical_size, n.file_count, n.dir_count.saturating_add(1))
+            } else {
+                (n.logical_size, n.physical_size, u32::from(n.logical_size > 0 || n.physical_size > 0), 0)
+            }
+        };
+
+        // Subtract from old ancestor chain
+        let mut p = old_parent;
+        let mut guard = 0usize;
+        while p != NO_NODE && (p as usize) < self.nodes.len() && guard < 512 {
+            let pn = &mut self.nodes[p as usize];
+            pn.logical_size = pn.logical_size.saturating_sub(d_log);
+            pn.physical_size = pn.physical_size.saturating_sub(d_phys);
+            pn.file_count = pn.file_count.saturating_sub(d_files);
+            pn.dir_count = pn.dir_count.saturating_sub(d_dirs);
+            if pn.parent == p {
+                break;
+            }
+            p = pn.parent;
+            guard += 1;
+        }
+        self.detach_child_from_parent(old_parent, node_id);
+        self.attach_child_to_parent(new_parent, node_id);
+        if !new_name.is_empty() && !self.node_name(node_id).eq(new_name) {
+            self.rename_live_node(node_id, new_name, color_scheme);
+        }
+
+        // Add to new ancestor chain
+        let mut np = new_parent;
+        let mut g2 = 0usize;
+        while np != NO_NODE && (np as usize) < self.nodes.len() && g2 < 512 {
+            let pn = &mut self.nodes[np as usize];
+            pn.logical_size = pn.logical_size.saturating_add(d_log);
+            pn.physical_size = pn.physical_size.saturating_add(d_phys);
+            pn.file_count = pn.file_count.saturating_add(d_files);
+            pn.dir_count = pn.dir_count.saturating_add(d_dirs);
+            if pn.parent == np {
+                break;
+            }
+            np = pn.parent;
+            g2 += 1;
+        }
+        self.sort_parent_children_by_phys(new_parent);
+        true
+    }
+
+    /// Updates a live file's logical/physical size and modification timestamp incrementally.
+    pub fn update_live_file_size(
+        &mut self,
+        node_id: u32,
+        new_logical: u64,
+        new_physical: u64,
+        new_modified_unix: u32,
+    ) {
+        let idx = node_id as usize;
+        if idx >= self.nodes.len() || node_id == 0 {
+            return;
+        }
+        let (is_dir, is_active, is_hl, old_log, old_phys, ext_id, parent) = {
+            let n = &self.nodes[idx];
+            (
+                n.is_dir(),
+                n.is_active(),
+                n.is_hardlink_dup(),
+                n.logical_size,
+                n.physical_size,
+                n.ext_id,
+                n.parent,
+            )
+        };
+        if is_dir || !is_active {
+            return;
+        }
+        let eff_phys = if is_hl { 0 } else { new_physical };
+        let log_diff = new_logical as i128 - old_log as i128;
+        let phys_diff = eff_phys as i128 - old_phys as i128;
+        {
+            let n = &mut self.nodes[idx];
+            n.logical_size = new_logical;
+            n.physical_size = eff_phys;
+            if new_modified_unix > 0 {
+                n.modified_unix = new_modified_unix;
+            }
+        }
+        if log_diff == 0 && phys_diff == 0 {
+            return;
+        }
+        let add_signed = |base: u64, diff: i128| -> u64 {
+            if diff >= 0 {
+                base.saturating_add(diff as u64)
+            } else {
+                base.saturating_sub((-diff) as u64)
+            }
+        };
+        if !is_hl {
+            if let Some(st) = self.ext_stats.get_mut(ext_id as usize) {
+                st.logical_bytes = add_signed(st.logical_bytes, log_diff);
+                st.physical_bytes = add_signed(st.physical_bytes, phys_diff);
+            }
+        }
+        let mut p = parent;
+        let mut guard = 0usize;
+        while p != NO_NODE && (p as usize) < self.nodes.len() && guard < 512 {
+            let pn = &mut self.nodes[p as usize];
+            pn.logical_size = add_signed(pn.logical_size, log_diff);
+            pn.physical_size = add_signed(pn.physical_size, phys_diff);
+            if pn.parent == p {
+                break;
+            }
+            p = pn.parent;
+            guard += 1;
+        }
+        if phys_diff != 0 {
+            let updated_free = add_signed(self.volume_free_bytes, -phys_diff);
+            self.volume_free_bytes = if self.volume_total_bytes > 0 {
+                updated_free.min(self.volume_total_bytes)
+            } else {
+                updated_free
+            };
+        }
+        self.sort_parent_children_by_phys(parent);
+        self.resort_ext_orders();
+    }
+
+    fn resort_ext_orders(&mut self) {
+        let stats = &self.ext_stats;
+        self.ext_order_phys = (0..stats.len() as u16).collect();
+        self.ext_order_phys
+            .sort_unstable_by(|&a, &b| stats[b as usize].physical_bytes.cmp(&stats[a as usize].physical_bytes));
+        self.ext_order_log = (0..stats.len() as u16).collect();
+        self.ext_order_log
+            .sort_unstable_by(|&a, &b| stats[b as usize].logical_bytes.cmp(&stats[a as usize].logical_bytes));
     }
 
     #[inline]
@@ -1801,5 +2414,238 @@ mod tests {
             .unwrap();
         merged.zero_out_subtree(a_id);
         assert_eq!(merged.root_size(SizeMode::Physical), 8192);
+    }
+
+    #[test]
+    fn recycle_bin_preserves_volume_free_space_while_permanent_delete_frees_it() {
+        let mut pool = StringPool::default();
+        let (r_off, r_len) = pool.push("C:");
+        let (rb_off, rb_len) = pool.push("$RECYCLE.BIN");
+        let (f1_off, f1_len) = pool.push("movie.mkv");
+        let (f2_off, f2_len) = pool.push("dump.tmp");
+        let (f3_off, f3_len) = pool.push("locked.bin");
+        let (f4_off, f4_len) = pool.push("ghost.dat");
+        let (f5_off, f5_len) = pool.push("moved.zip");
+
+        let mut ext = ExtRegistry::default();
+        let e_mkv = ext.intern("movie.mkv");
+        let e_tmp = ext.intern("dump.tmp");
+        let e_bin = ext.intern("locked.bin");
+        let e_dat = ext.intern("ghost.dat");
+        let e_zip = ext.intern("moved.zip");
+        ext.add_file(e_mkv, 1000, 900);
+        ext.add_file(e_tmp, 2000, 1800);
+        ext.add_file(e_bin, 500, 500);
+        ext.add_file(e_dat, 300, 300);
+        ext.add_file(e_zip, 400, 400);
+
+        let mut snap = ScanSnapshot {
+            target_label: "C:".into(),
+            root_path: "C:\\".into(),
+            scan_engine: ScanEngine::NtfsMft,
+            is_complete: true,
+            is_cancelled: false,
+            error: None,
+            elapsed_ms: 1,
+            scanned_files: 5,
+            scanned_dirs: 2,
+            skipped_errors: 0,
+            cloud_placeholders: 0,
+            hardlink_dups: 0,
+            volume_total_bytes: 100_000,
+            volume_free_bytes: 50_000,
+            nodes: vec![
+                FileNode {
+                    parent: NO_NODE,
+                    name_off: r_off,
+                    name_len: r_len,
+                    flags: node_flags::DIR,
+                    ..Default::default()
+                },
+                FileNode {
+                    parent: 0,
+                    name_off: rb_off,
+                    name_len: rb_len,
+                    flags: node_flags::DIR,
+                    ..Default::default()
+                },
+                FileNode {
+                    parent: 0,
+                    name_off: f1_off,
+                    name_len: f1_len,
+                    ext_id: e_mkv,
+                    logical_size: 900,
+                    physical_size: 1000,
+                    ..Default::default()
+                },
+                FileNode {
+                    parent: 0,
+                    name_off: f2_off,
+                    name_len: f2_len,
+                    ext_id: e_tmp,
+                    logical_size: 1800,
+                    physical_size: 2000,
+                    ..Default::default()
+                },
+                FileNode {
+                    parent: 0,
+                    name_off: f3_off,
+                    name_len: f3_len,
+                    ext_id: e_bin,
+                    logical_size: 500,
+                    physical_size: 500,
+                    ..Default::default()
+                },
+                FileNode {
+                    parent: 0,
+                    name_off: f4_off,
+                    name_len: f4_len,
+                    ext_id: e_dat,
+                    logical_size: 300,
+                    physical_size: 300,
+                    ..Default::default()
+                },
+                FileNode {
+                    parent: 0,
+                    name_off: f5_off,
+                    name_len: f5_len,
+                    ext_id: e_zip,
+                    logical_size: 400,
+                    physical_size: 400,
+                    ..Default::default()
+                },
+            ],
+            children: Vec::new(),
+            strings: pool,
+            ext_stats: ext.stats,
+            ext_order_phys: Vec::new(),
+            ext_order_log: Vec::new(),
+        };
+        snap.finalize_tree();
+        assert_eq!(snap.root_size(SizeMode::Physical), 4200);
+
+        // 1. Recycle Bin must NOT increase volume_free_bytes and MUST credit $RECYCLE.BIN!
+        snap.apply_node_state(2, FileNodeState::MovedToRecycleBin);
+        assert_eq!(snap.nodes[2].state(), FileNodeState::MovedToRecycleBin);
+        assert_eq!(snap.nodes[2].physical_size, 0);
+        assert_eq!(snap.nodes[1].physical_size, 1000, "$RECYCLE.BIN must absorb recycled bytes");
+        assert_eq!(snap.root_size(SizeMode::Physical), 4200, "volume used bytes unchanged on recycle");
+        assert_eq!(snap.volume_free_bytes, 50_000, "volume_free_bytes MUST NOT rise on recycle");
+
+        // Idempotency: re-applying does not double-subtract
+        snap.apply_node_state(2, FileNodeState::MovedToRecycleBin);
+        assert_eq!(snap.nodes[1].physical_size, 1000);
+
+        // 2. Permanent delete DOES credit volume_free_bytes and reduces root total
+        snap.apply_node_state(3, FileNodeState::PermanentlyDeleted);
+        assert_eq!(snap.nodes[3].state(), FileNodeState::PermanentlyDeleted);
+        assert_eq!(snap.volume_free_bytes, 52_000);
+        assert_eq!(snap.root_size(SizeMode::Physical), 2200);
+
+        // 3. Unconfirmed leaves sizes and free space completely intact
+        snap.apply_node_state(4, FileNodeState::Unconfirmed);
+        assert_eq!(snap.nodes[4].state(), FileNodeState::Unconfirmed);
+        assert_eq!(snap.nodes[4].physical_size, 500);
+        assert_eq!(snap.volume_free_bytes, 52_000);
+
+        // 4. Unavailable and RemovedFromSource shrink source without crediting volume_free_bytes
+        snap.apply_node_state(5, FileNodeState::Unavailable);
+        assert_eq!(snap.nodes[5].state(), FileNodeState::Unavailable);
+        assert_eq!(snap.nodes[5].physical_size, 0);
+        assert_eq!(snap.volume_free_bytes, 52_000);
+
+        snap.apply_node_state(6, FileNodeState::RemovedFromSource);
+        assert_eq!(snap.nodes[6].state(), FileNodeState::RemovedFromSource);
+        assert_eq!(snap.nodes[6].physical_size, 0);
+        assert_eq!(snap.volume_free_bytes, 52_000);
+        assert_eq!(snap.root_size(SizeMode::Physical), 1500); // $RECYCLE.BIN (1000) + locked.bin (500)
+    }
+
+    #[test]
+    fn incremental_live_create_rename_resize_move_and_recycle() {
+        let mut pool = StringPool::default();
+        let (r_off, r_len) = pool.push("D:");
+        let (d_off, d_len) = pool.push("Docs");
+        let (rb_off, rb_len) = pool.push("$RECYCLE.BIN");
+        let ext = ExtRegistry::default();
+        let mut snap = ScanSnapshot {
+            target_label: "D:".into(),
+            root_path: "D:\\".into(),
+            scan_engine: ScanEngine::NtfsMft,
+            is_complete: true,
+            is_cancelled: false,
+            error: None,
+            elapsed_ms: 1,
+            scanned_files: 0,
+            scanned_dirs: 2,
+            skipped_errors: 0,
+            cloud_placeholders: 0,
+            hardlink_dups: 0,
+            volume_total_bytes: 50_000,
+            volume_free_bytes: 40_000,
+            nodes: vec![
+                FileNode {
+                    parent: NO_NODE,
+                    name_off: r_off,
+                    name_len: r_len,
+                    flags: node_flags::DIR,
+                    ..Default::default()
+                },
+                FileNode {
+                    parent: 0,
+                    name_off: d_off,
+                    name_len: d_len,
+                    flags: node_flags::DIR,
+                    ..Default::default()
+                },
+                FileNode {
+                    parent: 0,
+                    name_off: rb_off,
+                    name_len: rb_len,
+                    flags: node_flags::DIR,
+                    ..Default::default()
+                },
+            ],
+            children: Vec::new(),
+            strings: pool,
+            ext_stats: ext.stats,
+            ext_order_phys: Vec::new(),
+            ext_order_log: Vec::new(),
+        };
+        snap.finalize_tree();
+
+        // Create file under Docs
+        let fid = snap
+            .add_live_child(1, "draft.txt", false, 1000, 4096, 100, 42, MapColorScheme::ClassicWiz)
+            .expect("created");
+        assert_eq!(snap.find_node_by_rel_path(r"Docs\draft.txt"), Some(fid));
+        assert_eq!(snap.root_size(SizeMode::Physical), 4096);
+        assert_eq!(snap.volume_free_bytes, 35_904);
+
+        // Resize file upward
+        snap.update_live_file_size(fid, 5000, 8192, 200);
+        assert_eq!(snap.root_size(SizeMode::Logical), 5000);
+        assert_eq!(snap.root_size(SizeMode::Physical), 8192);
+        assert_eq!(snap.volume_free_bytes, 31_808);
+
+        // Rename file changing extension (.txt -> .md)
+        snap.rename_live_node(fid, "notes.md", MapColorScheme::ClassicWiz);
+        assert_eq!(snap.find_node_by_rel_path(r"Docs\notes.md"), Some(fid));
+        assert_eq!(snap.find_node_by_rel_path(r"Docs\draft.txt"), None);
+        let md_stat = snap.ext_stats.iter().find(|s| s.ext == "md").expect("md ext");
+        assert_eq!(md_stat.physical_bytes, 8192);
+        assert_eq!(md_stat.file_count, 1);
+
+        // Move into root (D:\notes.md)
+        assert!(snap.move_live_node(fid, 0, "notes.md", MapColorScheme::ClassicWiz));
+        assert_eq!(snap.find_node_by_rel_path("notes.md"), Some(fid));
+        assert_eq!(snap.nodes[1].physical_size, 0);
+        assert_eq!(snap.root_size(SizeMode::Physical), 8192);
+
+        // Move into $RECYCLE.BIN keeps struck-through node in place and does NOT free volume space!
+        assert!(snap.move_live_node(fid, 2, "$R123.md", MapColorScheme::ClassicWiz));
+        assert_eq!(snap.nodes[fid as usize].state(), FileNodeState::MovedToRecycleBin);
+        assert_eq!(snap.nodes[2].physical_size, 8192);
+        assert_eq!(snap.volume_free_bytes, 31_808);
     }
 }

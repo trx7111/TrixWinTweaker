@@ -8,10 +8,19 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwapOption;
 use crossbeam_deque::{Injector, Steal, Worker};
 
+use crate::config::{MapColorScheme, ScanPerfProfile};
 use crate::disk_analyzer::model::{
-    node_flags, ExtRegistry, FileNode, ScanEngine, ScanSnapshot, StringPool, NO_NODE,
+    node_flags, ExtRegistry, FileNode, ScanEngine, ScanProfile, ScanSnapshot, StringPool, NO_NODE,
 };
-use crate::disk_analyzer::volumes::query_cluster_size;
+use crate::disk_analyzer::volumes::{
+    choose_walk_threads, detect_drive_media_type, query_cluster_size, DriveMediaType,
+};
+
+#[derive(Debug, Clone)]
+pub struct WalkScanOutput {
+    pub snapshot: Arc<ScanSnapshot>,
+    pub profile: ScanProfile,
+}
 
 struct RawWalkEntry {
     parent_idx: u32,
@@ -404,16 +413,19 @@ mod win_walk {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn scan_folders_parallel(
     roots: Vec<PathBuf>,
     target_label: String,
     vol_total: u64,
     vol_free: u64,
+    perf_profile: ScanPerfProfile,
+    color_scheme: MapColorScheme,
     live_slot: &Arc<ArcSwapOption<ScanSnapshot>>,
     cancel: &Arc<AtomicBool>,
     progress_counter: &Arc<AtomicU64>,
     on_tick: &(dyn Fn() + Send + Sync),
-) -> Result<ScanSnapshot, String> {
+) -> Result<WalkScanOutput, String> {
     if roots.is_empty() {
         return Err("Не выбрана ни одна папка для сканирования.".to_string());
     }
@@ -498,10 +510,14 @@ pub fn scan_folders_parallel(
     let active_workers = Arc::new(AtomicU64::new(0));
     let last_publish = Arc::new(Mutex::new(Instant::now()));
 
-    let num_threads = thread::available_parallelism()
+    let media_type = roots
+        .first()
+        .map(|r| detect_drive_media_type(r))
+        .unwrap_or(DriveMediaType::Unknown);
+    let cpus = thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 10);
+        .unwrap_or(4);
+    let num_threads = choose_walk_threads(media_type, perf_profile, cpus);
     let mut workers = Vec::with_capacity(num_threads);
     let mut stealers = Vec::with_capacity(num_threads);
     for _ in 0..num_threads {
@@ -566,10 +582,13 @@ pub fn scan_folders_parallel(
                     {
                         match win_walk::read_dir_fast(&job.path, job.cluster_size) {
                             Ok(entries) => {
+                                // Gather file IDs without holding WalkState mutex, then deduplicate once per directory!
+                                let mut pending_dir_ids: Vec<(usize, PathBuf, (u32, u64))> =
+                                    Vec::new();
+                                let mut pending_hl_ids: Vec<(usize, (u32, u64))> = Vec::new();
                                 for e in entries {
-                                    let mut flags = e.flags;
-                                    let mut phys = e.physical_size;
                                     let mut file_index = 0u64;
+                                    let local_idx = batch_entries.len();
 
                                     if e.is_dir {
                                         if !e.is_reparse_link {
@@ -577,17 +596,11 @@ pub fn scan_folders_parallel(
                                                 win_walk::query_file_id_and_links(&e.full_path, true)
                                             {
                                                 file_index = idx;
-                                                let inserted = state
-                                                    .lock()
-                                                    .map(|mut st| st.visited_dirs.insert((vol, idx)))
-                                                    .unwrap_or(false);
-                                                if inserted {
-                                                    child_dirs.push((
-                                                        batch_entries.len(),
-                                                        e.full_path,
-                                                        job.cluster_size,
-                                                    ));
-                                                }
+                                                pending_dir_ids.push((
+                                                    local_idx,
+                                                    e.full_path,
+                                                    (vol, idx),
+                                                ));
                                             }
                                         }
                                     } else if e.may_have_hardlinks {
@@ -596,14 +609,7 @@ pub fn scan_folders_parallel(
                                         {
                                             file_index = idx;
                                             if nlinks > 1 {
-                                                let first = state
-                                                    .lock()
-                                                    .map(|mut st| st.seen_hardlinks.insert((vol, idx)))
-                                                    .unwrap_or(true);
-                                                if !first {
-                                                    phys = 0;
-                                                    flags |= node_flags::HARDLINK_DUP;
-                                                }
+                                                pending_hl_ids.push((local_idx, (vol, idx)));
                                             }
                                         }
                                     }
@@ -613,12 +619,33 @@ pub fn scan_folders_parallel(
                                         name: e.name,
                                         is_dir: e.is_dir,
                                         logical_size: e.logical_size,
-                                        physical_size: phys,
-                                        flags,
+                                        physical_size: e.physical_size,
+                                        flags: e.flags,
                                         win_attrs: e.win_attrs,
                                         modified_unix: e.modified_unix,
                                         file_index,
                                     });
+                                }
+
+                                if !pending_dir_ids.is_empty() || !pending_hl_ids.is_empty() {
+                                    if let Ok(mut st) = state.lock() {
+                                        for (idx, full_path, key) in pending_dir_ids {
+                                            if st.visited_dirs.insert(key) {
+                                                child_dirs.push((
+                                                    idx,
+                                                    full_path,
+                                                    job.cluster_size,
+                                                ));
+                                            }
+                                        }
+                                        for (idx, key) in pending_hl_ids {
+                                            if !st.seen_hardlinks.insert(key) {
+                                                batch_entries[idx].physical_size = 0;
+                                                batch_entries[idx].flags |=
+                                                    node_flags::HARDLINK_DUP;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Err(()) => dir_err = true,
@@ -769,7 +796,7 @@ pub fn scan_folders_parallel(
     });
 
     let cancelled = cancel.load(Ordering::Relaxed);
-    let final_snap = {
+    let mut final_snap = {
         let st = state
             .lock()
             .map_err(|_| "Ошибка блокировки состояния сканирования.".to_string())?;
@@ -784,9 +811,33 @@ pub fn scan_folders_parallel(
             cancelled,
         )
     };
-    live_slot.store(Some(Arc::new(final_snap.clone())));
+    let fin_start = Instant::now();
+    final_snap.apply_ranked_colors(color_scheme);
+    let finalize_ms = fin_start.elapsed().as_millis() as u64;
+    let total_ms = started.elapsed().as_millis() as u64;
+    final_snap.elapsed_ms = total_ms;
+    let ram = final_snap.estimated_ram_bytes();
+    let records_total = final_snap.scanned_files.saturating_add(final_snap.scanned_dirs);
+
+    let arc = Arc::new(final_snap);
+    live_slot.store(Some(arc.clone()));
     on_tick();
-    Ok(final_snap)
+    Ok(WalkScanOutput {
+        snapshot: arc,
+        profile: ScanProfile {
+            read_and_parse_ms: total_ms.saturating_sub(finalize_ms),
+            assemble_tree_ms: 0,
+            finalize_ms,
+            total_ms,
+            records_total,
+            bytes_read: 0,
+            bitmap_used: false,
+            estimated_ram_bytes: ram,
+            threads_used: num_threads,
+            chunk_bytes: 0,
+            media_type,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -807,11 +858,13 @@ mod tests {
         let prog = Arc::new(AtomicU64::new(0));
         let ticks = AtomicU64::new(0);
 
-        let snap = scan_folders_parallel(
+        let out = scan_folders_parallel(
             vec![root.clone()],
             "TestDir".into(),
             0,
             0,
+            ScanPerfProfile::Auto,
+            MapColorScheme::ClassicWiz,
             &slot,
             &cancel,
             &prog,
@@ -820,11 +873,13 @@ mod tests {
             },
         )
         .expect("walk ok");
+        let snap = out.snapshot;
 
         assert!(snap.is_complete);
         assert_eq!(snap.scanned_files, 2);
         assert_eq!(snap.root_size(SizeMode::Logical), 3500);
         assert!(snap.root_size(SizeMode::Physical) >= 3500);
+        assert!(out.profile.threads_used >= 1);
         assert!(slot.load().is_some());
         assert!(ticks.load(Ordering::Relaxed) >= 1);
 

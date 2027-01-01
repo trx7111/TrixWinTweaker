@@ -2,11 +2,11 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, Rect, RichText, Stroke, 
 
 use crate::config::UI_SCALE_PRESETS;
 use crate::i18n::{format_bytes_lang, tr, Language};
-use crate::storage::{storage_backend, StorageBackend};
+use crate::storage::{last_persist_error, storage_backend, StorageBackend};
 use crate::theme::{
     apply_animation_pref, font_regular, font_semibold, AccentColor, ThemeId, ThemePalette,
 };
-use crate::ui::TrixApp;
+use crate::ui::{fit_modal_size, layout_single_line_ellipsis, TrixApp};
 use crate::updater::{open_releases_page, UpdateUiState, CURRENT_VERSION, RELEASES_PAGE_URL};
 
 pub fn render(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePalette) {
@@ -17,8 +17,8 @@ pub fn render(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePalette) {
     let lang = app.config.language;
     let mut is_open = app.show_settings;
     let screen = ctx.screen_rect();
-    let win_w = (screen.width() - 48.0).clamp(320.0, 472.0);
-    let max_body_h = (screen.height() - 100.0).clamp(220.0, 620.0);
+    let (win_w, max_body_h) = fit_modal_size(screen, 492.0, 760.0, 290.0, 220.0);
+    let max_body_h = (max_body_h - 48.0).max(160.0);
     let btn_r = if palette.is_retro {
         CornerRadius::same(1)
     } else {
@@ -188,9 +188,10 @@ pub fn render(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePalette) {
                     ui.add_space(6.0);
 
                     let mut chosen_theme: Option<ThemeId> = None;
-                    let cols = 2usize;
+                    let cols = if content_w < 290.0 { 1usize } else { 2usize };
                     let gap = 6.0;
-                    let tile_w = ((content_w - gap * (cols as f32 - 1.0)) / cols as f32).max(110.0);
+                    let tile_w =
+                        ((content_w - gap * (cols as f32 - 1.0)) / cols as f32).max(100.0);
                     let tile_h = 28.0;
 
                     for chunk in ThemeId::ALL.chunks(cols) {
@@ -236,15 +237,23 @@ pub fn render(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePalette) {
                                     5.2,
                                     tp.accent,
                                 );
-                                ui.painter().text(
-                                    egui::pos2(rect.left() + 36.0, cy),
-                                    egui::Align2::LEFT_CENTER,
+                                let theme_lbl_g = layout_single_line_ellipsis(
+                                    ui.painter(),
                                     theme_id.label_for(lang),
                                     if active {
                                         font_semibold(12.0)
                                     } else {
                                         font_regular(12.0)
                                     },
+                                    tp.text_primary,
+                                    (tile_w - if active { 54.0 } else { 42.0 }).max(36.0),
+                                );
+                                ui.painter().galley(
+                                    egui::pos2(
+                                        rect.left() + 36.0,
+                                        cy - theme_lbl_g.size().y * 0.5,
+                                    ),
+                                    theme_lbl_g,
                                     tp.text_primary,
                                 );
                                 if active {
@@ -274,8 +283,9 @@ pub fn render(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePalette) {
                     ui.add_space(7.0);
 
                     // 4. Mini Accent Color Tiles (5 colors + Default reset pill)
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0;
+                        ui.spacing_mut().item_spacing.y = 6.0;
                         ui.label(
                             RichText::new(tr(lang, "Акцент:", "Accent:"))
                                 .font(font_semibold(12.0))
@@ -521,8 +531,9 @@ pub fn render(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePalette) {
                         app.update_status,
                         UpdateUiState::Checking | UpdateUiState::Downloading { .. }
                     );
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.y = 6.0;
                         let check_btn = egui::Button::new(
                             RichText::new(tr(
                                 lang,
@@ -638,13 +649,18 @@ pub fn render(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePalette) {
                             &mut rm,
                             RichText::new(tr(
                                 lang,
-                                "Снижение анимации (Reduced Motion)",
+                                "Снижение анимации",
                                 "Reduced Motion",
                             ))
                             .font(font_regular(12.0))
                             .color(palette.text_primary),
                         )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tr(
+                            lang,
+                            "Отключает плавные переходы, переливы кнопок и анимацию раскрытия кольца Sunburst (полезно на слабых ПК и по RDP).",
+                            "Disables smooth transitions, button sheen, and Sunburst reveal animations (helpful on slower PCs or RDP).",
+                        ));
                     if rm_resp.changed() && rm != app.config.reduced_motion {
                         app.config.reduced_motion = rm;
                         apply_animation_pref(ctx, rm);
@@ -653,24 +669,29 @@ pub fn render(app: &mut TrixApp, ctx: &egui::Context, palette: ThemePalette) {
                         }
                     }
 
-                    ui.add_space(6.0);
-                    let port_desc = match storage_backend() {
-                        StorageBackend::EmbeddedExeStream => tr(
-                            lang,
-                            "Портативность: настройки, бэкап и следы хранятся внутри .exe (поток NTFS).",
-                            "Portable: settings, backup, and traces live inside the .exe (NTFS stream).",
-                        ),
-                        StorageBackend::MemoryOnly => tr(
-                            lang,
-                            "Портативность: режим только в ОЗУ (диск без поддержки потоков NTFS).",
-                            "Portable: RAM-only mode (volume lacks NTFS streams).",
-                        ),
-                    };
-                    ui.label(
-                        RichText::new(port_desc)
-                            .font(font_regular(11.0))
-                            .color(palette.text_muted),
-                    );
+                    if matches!(storage_backend(), StorageBackend::MemoryOnly) {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "Режим только в ОЗУ: этот диск не поддерживает встроенные потоки NTFS, поэтому изменения не сохранятся после закрытия.",
+                                "RAM-only mode: this volume does not support NTFS streams, so changes will not persist after closing.",
+                            ))
+                            .font(font_regular(10.8))
+                            .color(palette.warning),
+                        );
+                    }
+                    if let Some(err) = last_persist_error() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {err}",
+                                tr(lang, "Ошибка сохранения", "Save error")
+                            ))
+                            .font(font_regular(10.8))
+                            .color(palette.danger),
+                        );
+                    }
                 });
         });
 

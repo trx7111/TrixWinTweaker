@@ -423,7 +423,7 @@ struct Winapp2GroupTweak {
     name: &'static str,
     name_en: &'static str,
     section: CleanupSection,
-    min_preset: CleanupPreset,
+    recommended_preset: CleanupPreset,
     risk: RiskLevel,
     description: &'static str,
     description_en: &'static str,
@@ -476,7 +476,7 @@ impl Tweak for Winapp2GroupTweak {
             conflicts_with: &[],
             folder_path: self.resolve_folder_path(),
             safe_for_select_all: self.risk == RiskLevel::Safe,
-            min_preset: self.min_preset,
+            recommended_preset: self.recommended_preset,
             hide_when_unavailable: self.hide_when_unavailable,
             reversible: false,
         }
@@ -489,14 +489,17 @@ impl Tweak for Winapp2GroupTweak {
         } else {
             cleanmgr_com::get_space_used_many(self.cleanmgr_keys)
         };
+        let (ext_bytes, ext_files) = crate::tweaks::winapp2_db::extra_bucket_stats(self.id);
 
-        if !any_exists && !com_avail {
+        if !any_exists && !com_avail && ext_files == 0 {
             return TweakStatus::Unavailable("Не обнаружено".to_string());
         }
 
         TweakStatus::Cleanable {
-            bytes: dir_bytes.saturating_add(com_bytes),
-            files: dir_files,
+            bytes: dir_bytes
+                .saturating_add(com_bytes)
+                .saturating_add(ext_bytes),
+            files: dir_files.saturating_add(ext_files),
         }
     }
 
@@ -545,6 +548,12 @@ impl Tweak for Winapp2GroupTweak {
                 freed_bytes = freed_bytes.saturating_add(com_freed);
             }
         }
+
+        let (ext_freed, ext_del, ext_skip) =
+            crate::tweaks::winapp2_db::apply_extra_bucket(self.id, excluded);
+        freed_bytes = freed_bytes.saturating_add(ext_freed);
+        deleted_files = deleted_files.saturating_add(ext_del);
+        skipped_files = skipped_files.saturating_add(ext_skip);
 
         let mut scheduled_reboot = 0usize;
         if self.reboot_fallback_on_locked && skipped_files > 0 && !all_roots.is_empty() {
@@ -598,6 +607,15 @@ impl Tweak for Winapp2GroupTweak {
                 item
             })
             .collect();
+
+        let mut seen_keys: HashSet<String> = items.iter().map(|i| i.key.clone()).collect();
+        for ext_item in crate::tweaks::winapp2_db::extra_bucket_inspect_items(self.id) {
+            if seen_keys.insert(ext_item.key.clone()) {
+                items.push(ext_item);
+            }
+        }
+        items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.title.cmp(&b.title)));
+        items.truncate(MAX_INSPECT_ITEMS);
 
         if !self.cleanmgr_keys.is_empty() {
             let (com_bytes, com_avail) = cleanmgr_com::get_space_used_many(self.cleanmgr_keys);
@@ -679,14 +697,6 @@ const RULES_WINDOWS_STORAGE_EXTRA: &[Winapp2Rule] = &[
         check_deletable: true,
     },
     Winapp2Rule {
-        sub_name: "Windows FontCache",
-        path_template: r"%WinDir%\ServiceProfiles\LocalService\AppData\Local\FontCache",
-        file_mask: "*.dat",
-        mode: FileKeyMode::FilesOnly,
-        excludes: &[],
-        check_deletable: true,
-    },
-    Winapp2Rule {
         sub_name: ".NET Assembly Temp",
         path_template: r"%WinDir%\assembly\temp",
         file_mask: "*.*",
@@ -727,6 +737,38 @@ const RULES_WINDOWS_STORAGE_EXTRA: &[Winapp2Rule] = &[
         check_deletable: false,
     },
     Winapp2Rule {
+        sub_name: "Windows Widgets Dawn & GrShaderCache",
+        path_template: r"%LocalAppData%\Packages\MicrosoftWindows.Client.WebExperience_*\LocalState\EBWebView\GrShaderCache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: &[],
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Windows Widgets DawnGraphiteCache",
+        path_template: r"%LocalAppData%\Packages\MicrosoftWindows.Client.WebExperience_*\LocalState\EBWebView\Default\DawnGraphiteCache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: &[],
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Windows Widgets DawnWebGPUCache",
+        path_template: r"%LocalAppData%\Packages\MicrosoftWindows.Client.WebExperience_*\LocalState\EBWebView\Default\DawnWebGPUCache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: &[],
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Windows Widgets Crashpad",
+        path_template: r"%LocalAppData%\Packages\MicrosoftWindows.Client.WebExperience_*\LocalState\EBWebView\Crashpad\reports",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: &[],
+        check_deletable: false,
+    },
+    Winapp2Rule {
         sub_name: "Windows Widgets Service Worker Cache",
         path_template: r"%LocalAppData%\Packages\MicrosoftWindows.Client.WebExperience_*\LocalState\EBWebView\Default\Service Worker\CacheStorage",
         file_mask: "*.*",
@@ -741,6 +783,22 @@ const RULES_WINDOWS_STORAGE_EXTRA: &[Winapp2Rule] = &[
         mode: FileKeyMode::RemoveSelf,
         excludes: &[],
         check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Windows WER Temp",
+        path_template: r"%ProgramData%\Microsoft\Windows\WER\Temp",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: true,
+    },
+    Winapp2Rule {
+        sub_name: "Power Efficiency Diagnostics",
+        path_template: r"%WinDir%\System32",
+        file_mask: "energy-report*.html",
+        mode: FileKeyMode::FilesOnly,
+        excludes: &[],
+        check_deletable: true,
     },
 ];
 
@@ -870,6 +928,46 @@ const RULES_DEV_TOOLS: &[Winapp2Rule] = &[
         check_deletable: false,
     },
     Winapp2Rule {
+        sub_name: "Electron-Builder Download Cache",
+        path_template: r"%LocalAppData%\electron-builder\Cache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: &[],
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "TypeScript Typings Cache",
+        path_template: r"%LocalAppData%\Microsoft\TypeScript",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: &[],
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Qt Framework Cache",
+        path_template: r"%LocalAppData%\QtProject",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: ".NET Temporary ASP.NET Files (x86)",
+        path_template: r"%WinDir%\Microsoft.NET\Framework\v4.0.30319\Temporary ASP.NET Files",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: true,
+    },
+    Winapp2Rule {
+        sub_name: ".NET Temporary ASP.NET Files (x64)",
+        path_template: r"%WinDir%\Microsoft.NET\Framework64\v4.0.30319\Temporary ASP.NET Files",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: true,
+    },
+    Winapp2Rule {
         sub_name: "Visual Studio ComponentModelCache",
         path_template: r"%LocalAppData%\Microsoft\VisualStudio\*\ComponentModelCache",
         file_mask: "*.*",
@@ -997,20 +1095,12 @@ const RULES_NVIDIA_AMD_DRIVERS: &[Winapp2Rule] = &[
         path_template: r"%ProgramData%\NVIDIA Corporation\NVIDIA App\UpdateFramework\ota-artifacts",
         file_mask: "*.*",
         mode: FileKeyMode::RemoveSelf,
-        excludes: &["plugins", "registry", "status", "profile-catalog"],
+        excludes: &[],
         check_deletable: false,
     },
     Winapp2Rule {
         sub_name: "NVIDIA Downloader",
         path_template: r"%ProgramData%\NVIDIA Corporation\Downloader",
-        file_mask: "*.*",
-        mode: FileKeyMode::RemoveSelf,
-        excludes: &[],
-        check_deletable: false,
-    },
-    Winapp2Rule {
-        sub_name: "NVIDIA NV_Cache",
-        path_template: r"%ProgramData%\NVIDIA Corporation\NV_Cache",
         file_mask: "*.*",
         mode: FileKeyMode::RemoveSelf,
         excludes: &[],
@@ -1023,6 +1113,54 @@ const RULES_NVIDIA_AMD_DRIVERS: &[Winapp2Rule] = &[
         mode: FileKeyMode::RemoveSelf,
         excludes: &[],
         check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "NVIDIA App SessionLogs",
+        path_template: r"%ProgramData%\NVIDIA Corporation\NVIDIA App\SessionLogs",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: true,
+    },
+    Winapp2Rule {
+        sub_name: "NVIDIA App MessageBus Logs",
+        path_template: r"%ProgramData%\NVIDIA Corporation\NVIDIA App\MessageBus",
+        file_mask: "*.log",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: true,
+    },
+    Winapp2Rule {
+        sub_name: "NVIDIA Driver Diagnostics",
+        path_template: r"%ProgramData%\NVIDIA Corporation\NVIDIA App\NvDriverDiagnostics",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: true,
+    },
+    Winapp2Rule {
+        sub_name: "NVIDIA Telemetry",
+        path_template: r"%ProgramData%\NVIDIA Corporation\NvTelemetry",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: true,
+    },
+    Winapp2Rule {
+        sub_name: "NVIDIA FrameView Logs",
+        path_template: r"%ProgramData%\NVIDIA Corporation\FrameViewSDK",
+        file_mask: "*.log",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: true,
+    },
+    Winapp2Rule {
+        sub_name: "NVIDIA ShadowPlay Logs",
+        path_template: r"%ProgramData%\NVIDIA Corporation\ShadowPlay",
+        file_mask: "*.log",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: true,
     },
     Winapp2Rule {
         sub_name: "NVIDIA App CefCache",
@@ -1071,6 +1209,22 @@ const RULES_NVIDIA_AMD_DRIVERS: &[Winapp2Rule] = &[
         mode: FileKeyMode::RemoveSelf,
         excludes: &[],
         check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "AMD Logs & Cache",
+        path_template: r"%LocalAppData%\AMD\CN",
+        file_mask: "*.log",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: true,
+    },
+    Winapp2Rule {
+        sub_name: "AMD ProgramData Logs",
+        path_template: r"%ProgramData%\AMD\Logs",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: true,
     },
     Winapp2Rule {
         sub_name: "Intel Driver Logs",
@@ -1213,6 +1367,12 @@ const ADOBE_EXCLUDES: &[&str] = &[
     "settings",
     "slcache",
     "opm.db",
+    "actions",
+    "brushes",
+    "workspaces",
+    "styles",
+    "swatches",
+    "patterns",
 ];
 
 const RULES_ADOBE: &[Winapp2Rule] = &[
@@ -1257,6 +1417,62 @@ const RULES_ADOBE: &[Winapp2Rule] = &[
         check_deletable: false,
     },
     Winapp2Rule {
+        sub_name: "Adobe Common Analyzer Cache",
+        path_template: r"%AppData%\Adobe\Common\Analyzer Cache Files",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe Common Thumbnail Cache",
+        path_template: r"%AppData%\Adobe\Common\Thumbnail Cache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe DynamicLinkManager Cache",
+        path_template: r"%AppData%\Adobe\dynamiclinkmanager",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe Creative Cloud Logs (ulog_*)",
+        path_template: r"%AppData%\Adobe",
+        file_mask: "ulog_*.log",
+        mode: FileKeyMode::Recurse,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe ACE Config Cache",
+        path_template: r"%AppData%\Adobe",
+        file_mask: "ACEConfigCache*.lst",
+        mode: FileKeyMode::Recurse,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe CrashReporter Logs",
+        path_template: r"%AppData%\Adobe\CRLogs",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe Local CrashReporter",
+        path_template: r"%LocalAppData%\Adobe\CrashReporter",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
         sub_name: "Adobe CameraRaw Cache",
         path_template: r"%LocalAppData%\Adobe\CameraRaw\Cache",
         file_mask: "*.*",
@@ -1265,8 +1481,24 @@ const RULES_ADOBE: &[Winapp2Rule] = &[
         check_deletable: false,
     },
     Winapp2Rule {
+        sub_name: "Adobe CameraRaw Cache2",
+        path_template: r"%LocalAppData%\Adobe\CameraRaw\Cache2",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
         sub_name: "Adobe CameraRaw Cache (Roaming)",
         path_template: r"%AppData%\Adobe\CameraRaw\Cache",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe CameraRaw GPU Cache",
+        path_template: r"%AppData%\Adobe\CameraRaw\GPU",
         file_mask: "*.*",
         mode: FileKeyMode::Recurse,
         excludes: ADOBE_EXCLUDES,
@@ -1300,6 +1532,102 @@ const RULES_ADOBE: &[Winapp2Rule] = &[
         sub_name: "Adobe UXP Logs",
         path_template: r"%AppData%\Adobe\UXP\Logs",
         file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe UXP Cache",
+        path_template: r"%AppData%\Adobe\UXP\*\Cache",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe UXP WebView2 Cache (1P)",
+        path_template: r"%AppData%\Adobe\UXP\PluginsStorage\*\*\WebView\*\*\EBWebView\Default\Cache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe UXP WebView2 Cache (Shared)",
+        path_template: r"%AppData%\Adobe\UXP\PluginsStorage\*\*\Shared\EBWebView\Default\Cache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe UXP WebView2 Code Cache (1P)",
+        path_template: r"%AppData%\Adobe\UXP\PluginsStorage\*\*\WebView\*\*\EBWebView\Default\Code Cache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe UXP WebView2 Code Cache (Shared)",
+        path_template: r"%AppData%\Adobe\UXP\PluginsStorage\*\*\Shared\EBWebView\Default\Code Cache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe UXP WebView2 GrShaderCache (1P)",
+        path_template: r"%AppData%\Adobe\UXP\PluginsStorage\*\*\WebView\*\*\EBWebView\GrShaderCache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe UXP WebView2 GrShaderCache (Shared)",
+        path_template: r"%AppData%\Adobe\UXP\PluginsStorage\*\*\Shared\EBWebView\GrShaderCache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe UXP WebView2 CRX Cache",
+        path_template: r"%AppData%\Adobe\UXP\PluginsStorage\*\*\WebView\*\*\EBWebView\component_crx_cache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe UXP WebView2 Subresource Filter",
+        path_template: r"%AppData%\Adobe\UXP\PluginsStorage\*\*\WebView\*\*\EBWebView\Subresource Filter",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe UXP WebView2 GPUCache (1P)",
+        path_template: r"%AppData%\Adobe\UXP\PluginsStorage\*\*\WebView\*\*\EBWebView\Default\GPUCache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe UXP WebView2 GPUCache (Shared)",
+        path_template: r"%AppData%\Adobe\UXP\PluginsStorage\*\*\Shared\EBWebView\Default\GPUCache",
+        file_mask: "*.*",
+        mode: FileKeyMode::RemoveSelf,
+        excludes: ADOBE_EXCLUDES,
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Adobe TypeQuest Temp/Logs",
+        path_template: r"%AppData%\Adobe\typequest",
+        file_mask: "*.log",
         mode: FileKeyMode::Recurse,
         excludes: ADOBE_EXCLUDES,
         check_deletable: false,
@@ -1566,6 +1894,30 @@ const RULES_UTILITIES: &[Winapp2Rule] = &[
         excludes: &[],
         check_deletable: false,
     },
+    Winapp2Rule {
+        sub_name: "Windows Snipping Tool Cache",
+        path_template: r"%LocalAppData%\Packages\Microsoft.ScreenSketch_*\LocalCache",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Microsoft Xbox App Cache",
+        path_template: r"%LocalAppData%\Packages\Microsoft.GamingApp_*\LocalCache",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: false,
+    },
+    Winapp2Rule {
+        sub_name: "Xbox Game Bar Cache",
+        path_template: r"%LocalAppData%\Packages\Microsoft.XboxGamingOverlay_*\LocalCache",
+        file_mask: "*.*",
+        mode: FileKeyMode::Recurse,
+        excludes: &[],
+        check_deletable: false,
+    },
 ];
 
 const RULES_VS_PACKAGES: &[Winapp2Rule] = &[Winapp2Rule {
@@ -1604,7 +1956,7 @@ pub fn winapp2_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Временные файлы служб (ServiceProfiles Temp)",
             name_en: "Service Profiles Temp Files",
             section: CleanupSection::System,
-            min_preset: CleanupPreset::Standard,
+            recommended_preset: CleanupPreset::Standard,
             risk: RiskLevel::Safe,
             description: "Очищает зависшие временные файлы и огромные старые дампы .dmp системных служб (LocalService\\AppData\\Local\\Temp и NetworkService\\AppData\\Local\\Temp). На многих ПК здесь скапливаются десятки гигабайт.",
             description_en: "Cleans stale temp files and oversized .dmp dumps left by Windows service profiles (LocalService and NetworkService Temp). Often reclaims gigabytes.",
@@ -1621,7 +1973,7 @@ pub fn winapp2_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Хранилище Windows и системные трассировки (Winsys)",
             name_en: "Windows Storage & System Traces (Winsys)",
             section: CleanupSection::System,
-            min_preset: CleanupPreset::Standard,
+            recommended_preset: CleanupPreset::Standard,
             risk: RiskLevel::Safe,
             description: "Дополнительные системные цели из FluentCleaner/Winsys: System32\\LogFiles (WMI, setupcln), USOShared\\Logs, Diagnosis ETLLogs, FontCache (*.dat) и официальные обработчики VolumeCaches (BranchCache, Content Indexer, Offline Pages, Setup/Reset Logs, User file versions).",
             description_en: "Extended FluentCleaner/Winsys targets: System32\\LogFiles (WMI, setupcln), USOShared\\Logs, Diagnosis ETLLogs, FontCache (*.dat), and official VolumeCaches handlers (BranchCache, Content Indexer, Offline Pages, Setup/Reset Logs, User file versions).",
@@ -1645,7 +1997,7 @@ pub fn winapp2_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Кэш установщиков Windows (Package Cache)",
             name_en: "Windows Installer Package Cache",
             section: CleanupSection::System,
-            min_preset: CleanupPreset::Aggressive,
+            recommended_preset: CleanupPreset::Aggressive,
             risk: RiskLevel::Danger,
             description: "Папка C:\\ProgramData\\Package Cache с кэшированными MSI/EXE-пакетами установщиков Visual C++, Visual Studio и других программ (WiX Burn).",
             description_en: "C:\\ProgramData\\Package Cache holding cached MSI/EXE installer packages for Visual C++, Visual Studio, and WiX Burn applications.",
@@ -1663,7 +2015,7 @@ pub fn winapp2_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Кэш WebCache, Cryptnet и WebView2",
             name_en: "WebCache, Cryptnet & WebView2 Cache",
             section: CleanupSection::Internet,
-            min_preset: CleanupPreset::Standard,
+            recommended_preset: CleanupPreset::Standard,
             risk: RiskLevel::Safe,
             description: "Очищает сетевой кэш Windows WebCache, кэш проверки сертификатов CryptnetUrlCache и технический кэш встроенного движка Microsoft Edge WebView2 (Cache, Code Cache, GPUCache).",
             description_en: "Cleans Windows WebCache, CryptnetUrlCache certificate cache, and Microsoft Edge WebView2 technical caches (Cache, Code Cache, GPUCache).",
@@ -1681,7 +2033,7 @@ pub fn winapp2_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Developer Tools (Gradle, npm, Cargo, VS, JetBrains)",
             name_en: "Developer Tools (Gradle, npm, Cargo, VS, JetBrains)",
             section: CleanupSection::AppsAndBrowsers,
-            min_preset: CleanupPreset::Standard,
+            recommended_preset: CleanupPreset::Standard,
             risk: RiskLevel::Safe,
             description: "Объединённый скан кэшей средств разработки: Gradle (caches/daemon), npm/Yarn/pnpm, Electron, Visual Studio, Cargo registry, pip/uv, NuGet, JetBrains, Android Studio, Go и Composer. Проекты и исходный код НЕ трогаются.",
             description_en: "Combined developer toolchain cache scan: Gradle (caches/daemon), npm/Yarn/pnpm, Electron, Visual Studio, Cargo registry, pip/uv, NuGet, JetBrains, Android Studio, Go, and Composer. Projects and source code are untouched.",
@@ -1698,7 +2050,7 @@ pub fn winapp2_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Пакеты обновлений драйверов (NVIDIA App, AMD, Intel)",
             name_en: "Driver Update Packages (NVIDIA App, AMD, Intel)",
             section: CleanupSection::AppsAndBrowsers,
-            min_preset: CleanupPreset::Standard,
+            recommended_preset: CleanupPreset::Standard,
             risk: RiskLevel::Safe,
             description: "Удаляет скачанные пакеты обновлений и временные установщики видеодрайверов: NVIDIA App UpdateFramework (только ota-artifacts), NVIDIA Downloader/NV_Cache/Logs, C:\\AMD, Intel Logs/ShaderCache. Установленные драйверы НЕ затрагиваются.",
             description_en: "Removes downloaded GPU update archives and extracted installers: NVIDIA App UpdateFramework (ota-artifacts only), NVIDIA Downloader/NV_Cache/Logs, C:\\AMD, Intel Logs/ShaderCache. Active drivers are untouched.",
@@ -1715,7 +2067,7 @@ pub fn winapp2_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Мультимедиа (CapCut, OBS, VLC, DaVinci, Movavi)",
             name_en: "Multimedia (CapCut, OBS, VLC, DaVinci, Movavi)",
             section: CleanupSection::AppsAndBrowsers,
-            min_preset: CleanupPreset::Standard,
+            recommended_preset: CleanupPreset::Standard,
             risk: RiskLevel::Safe,
             description: "Очищает кэш предпросмотра, обложек и логи видеоредакторов и плееров: CapCut (только Cache/CEF/Log), OBS Studio, VLC, Topaz, DaVinci Resolve, Movavi и Windows Media Player.",
             description_en: "Cleans preview caches, artwork, and logs for CapCut (Cache/CEF/Log only), OBS Studio, VLC, Topaz, DaVinci Resolve, Movavi, and Windows Media Player.",
@@ -1732,7 +2084,7 @@ pub fn winapp2_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Adobe (Media Cache, CameraRaw, логи)",
             name_en: "Adobe (Media Cache, CameraRaw, Logs)",
             section: CleanupSection::AppsAndBrowsers,
-            min_preset: CleanupPreset::Standard,
+            recommended_preset: CleanupPreset::Standard,
             risk: RiskLevel::Safe,
             description: "Очищает Media Cache, Peak Files, PTX, CameraRaw Cache и логи Photoshop / UXP / Creative Cloud.",
             description_en: "Cleans Adobe Media Cache, Peak Files, PTX, CameraRaw Cache, and Photoshop / UXP / Creative Cloud logs.",
@@ -1749,7 +2101,7 @@ pub fn winapp2_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Игры и лаунчеры (EA, Ubisoft, GOG, Riot, UE, Steam)",
             name_en: "Games & Launchers (EA, Ubisoft, GOG, Riot, UE, Steam)",
             section: CleanupSection::AppsAndBrowsers,
-            min_preset: CleanupPreset::Standard,
+            recommended_preset: CleanupPreset::Standard,
             risk: RiskLevel::Safe,
             description: "Дополнительные кэши и логи игровых лаунчеров: Steam (cefdata/depotcache), EA App/Origin, Ubisoft Connect, GOG Galaxy, Riot Games, Rockstar, Overwolf, LDPlayer и Unreal Engine DerivedDataCache.",
             description_en: "Extra game launcher caches and logs: Steam (cefdata/depotcache), EA App/Origin, Ubisoft Connect, GOG Galaxy, Riot Games, Rockstar, Overwolf, LDPlayer, and Unreal Engine DerivedDataCache.",
@@ -1766,7 +2118,7 @@ pub fn winapp2_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Утилиты (Discord packages, UWP, OneDrive, Office, Telegram)",
             name_en: "Utilities (Discord packages, UWP, OneDrive, Office, Telegram)",
             section: CleanupSection::AppsAndBrowsers,
-            min_preset: CleanupPreset::Standard,
+            recommended_preset: CleanupPreset::Standard,
             risk: RiskLevel::Safe,
             description: "Очищает старые пакеты обновлений Discord, временные папки UWP-приложений (TempState, AC\\INetCache, AC\\Temp), логи OneDrive, кэш Office, дампы Telegram, логи TeamViewer/qBittorrent и общий кэш CEF.",
             description_en: "Cleans old Discord update packages, UWP TempState/INetCache/Temp folders, OneDrive logs, Office caches, Telegram crash dumps, TeamViewer/qBittorrent logs, and shared CEF cache.",
@@ -1783,7 +2135,7 @@ pub fn winapp2_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Кэш ИИ-моделей (CLIP, PyTorch)",
             name_en: "AI Model Weights Cache (CLIP, PyTorch)",
             section: CleanupSection::AppsAndBrowsers,
-            min_preset: CleanupPreset::Aggressive,
+            recommended_preset: CleanupPreset::Aggressive,
             risk: RiskLevel::Caution,
             description: "Очищает скачанные веса моделей в ~/.cache/clip и ~/.cache/torch. Папка codex-runtimes НЕ затрагивается.",
             description_en: "Cleans downloaded model weights in ~/.cache/clip and ~/.cache/torch. codex-runtimes is strictly excluded.",
@@ -1800,7 +2152,7 @@ pub fn winapp2_tweaks() -> Vec<Arc<dyn Tweak>> {
             name: "Пакеты установки Visual Studio",
             name_en: "Visual Studio Installation Packages",
             section: CleanupSection::AppsAndBrowsers,
-            min_preset: CleanupPreset::Aggressive,
+            recommended_preset: CleanupPreset::Aggressive,
             risk: RiskLevel::Danger,
             description: "Кэш скачанных пакетов Visual Studio Installer (C:\\ProgramData\\Microsoft\\VisualStudio\\Packages). Часто занимает несколько гигабайт.",
             description_en: "Cached Visual Studio Installer packages (C:\\ProgramData\\Microsoft\\VisualStudio\\Packages). Often occupies several gigabytes.",
@@ -2411,14 +2763,25 @@ ExcludeKey1=FILE|%LocalAppData%\Example\Cache\|keep.dat
 
     #[test]
     fn live_winapp2_scan_audit_readonly() {
+        let ext_start = std::time::Instant::now();
+        crate::tweaks::winapp2_db::refresh_external_db_scan();
+        let ext_ms = ext_start.elapsed().as_millis();
+
         let all = crate::tweaks::all_tweaks();
         let mut safe_bytes = 0u64;
         let mut std_extra_bytes = 0u64;
         let mut aggr_extra_bytes = 0u64;
+        let mut total_db_extra = 0u64;
 
         println!("\n=== LIVE CLEANUP AUDIT (READ-ONLY) ===");
+        println!("  Bundled Winapp2 scan took: {ext_ms} ms");
         for t in &all {
             let m = t.meta();
+            assert!(
+                !m.name.starts_with("База Winapp"),
+                "Unexpected raw DB row: {}",
+                m.name
+            );
             if m.section == CleanupSection::DiskOptimization
                 || m.section == CleanupSection::Registry
             {
@@ -2430,16 +2793,23 @@ ExcludeKey1=FILE|%LocalAppData%\Example\Cache\|keep.dat
                 | TweakStatus::ShortcutsCleanable { bytes, .. } => bytes,
                 _ => 0,
             };
-            match m.min_preset {
+            let (db_b, db_f) = crate::tweaks::winapp2_db::extra_bucket_stats(m.id);
+            total_db_extra = total_db_extra.saturating_add(db_b);
+            match m.recommended_preset {
                 CleanupPreset::Safe => safe_bytes = safe_bytes.saturating_add(b),
                 CleanupPreset::Standard => std_extra_bytes = std_extra_bytes.saturating_add(b),
                 CleanupPreset::Aggressive => aggr_extra_bytes = aggr_extra_bytes.saturating_add(b),
             }
-            if b >= 10 * 1024 * 1024 {
+            if b >= 1024 * 1024 || db_f > 0 {
+                let db_tag = if db_f > 0 {
+                    format!("  [+DB: {} / {}]", format_bytes(db_b), db_f)
+                } else {
+                    String::new()
+                };
                 println!(
-                    "  [{:?}/{:?}] {:>10}  {} ({})",
+                    "  [{:?}/{:?}] {:>10}  {} ({}){db_tag}",
                     m.section,
-                    m.min_preset,
+                    m.recommended_preset,
                     format_bytes(b),
                     m.name,
                     m.id
@@ -2449,10 +2819,11 @@ ExcludeKey1=FILE|%LocalAppData%\Example\Cache\|keep.dat
         let std_total = safe_bytes.saturating_add(std_extra_bytes);
         let aggr_total = std_total.saturating_add(aggr_extra_bytes);
         println!(
-            "TOTALS -> Safe: {} | Standard: {} | Aggressive: {}",
+            "TOTALS -> Safe: {} | Standard: {} | Aggressive: {} | Integrated DB extra: {}",
             format_bytes(safe_bytes),
             format_bytes(std_total),
-            format_bytes(aggr_total)
+            format_bytes(aggr_total),
+            format_bytes(total_db_extra)
         );
         assert!(std_total >= safe_bytes);
         assert!(aggr_total >= std_total);

@@ -8,7 +8,7 @@ use crate::i18n::{format_bytes_lang, tr, Language};
 use crate::theme::{font_bold, font_regular, font_semibold, lerp_color, ThemePalette};
 use crate::tweaks::cleanup::open_folder_in_explorer;
 use crate::tweaks::RiskLevel;
-use crate::ui::{icons, layout_single_line_ellipsis, HoverInfo, TrixApp};
+use crate::ui::{fit_modal_size, icons, layout_single_line_ellipsis, HoverInfo, TrixApp};
 use crate::uninstaller::{
     open_in_regedit, open_web_search, save_deferred_leftover, AppTracesReport, InstalledApp,
     LeftoverOrigin, TraceConfidence, TraceItem, TraceKind,
@@ -300,6 +300,8 @@ fn hover_info_for_app(item: &InstalledApp, lang: Language) -> HoverInfo {
         description,
         warning,
         risk,
+        deletion_safety: None,
+        cyber_verdict: None,
         detail: Some(detail),
     }
 }
@@ -526,6 +528,8 @@ fn set_action_hover(
             .to_string(),
             warning: None,
             risk: RiskLevel::Safe,
+            deletion_safety: None,
+            cyber_verdict: None,
             detail: Some(item.name.clone()),
         });
     } else if fld_hov {
@@ -548,6 +552,8 @@ fn set_action_hover(
             },
             warning: None,
             risk: RiskLevel::Safe,
+            deletion_safety: None,
+            cyber_verdict: None,
             detail: item
                 .install_location
                 .as_ref()
@@ -564,6 +570,8 @@ fn set_action_hover(
             .to_string(),
             warning: None,
             risk: RiskLevel::Safe,
+            deletion_safety: None,
+            cyber_verdict: None,
             detail: Some(item.name.clone()),
         });
     } else if row_hov {
@@ -706,6 +714,80 @@ fn build_display_rows(
     (rows, leftovers, sys, user)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UninstallerCols {
+    pub chk_w: f32,
+    pub name_w: f32,
+    pub pub_w: f32,
+    pub type_w: f32,
+    pub size_w: f32,
+    pub date_w: f32,
+    pub act_w: f32,
+    pub show_publisher: bool,
+    pub show_type: bool,
+    pub show_date: bool,
+    pub x_name: f32,
+    pub x_pub: f32,
+    pub x_type: f32,
+    pub x_size: f32,
+    pub x_date: f32,
+}
+
+/// Computes responsive table columns for the Uninstaller tab, gracefully hiding secondary
+/// columns (`Date`, `Type`, `Publisher`) on narrow windows so nothing ever overflows.
+pub fn compute_uninstaller_columns(table_w: f32) -> UninstallerCols {
+    let w = table_w.max(240.0);
+    let chk_w = 30.0_f32;
+    let act_w = if w < 290.0 { 54.0_f32 } else { 68.0_f32 };
+    let show_date = w >= 650.0;
+    let show_type = w >= 550.0;
+    let show_publisher = w >= 450.0;
+    let type_w = if show_type {
+        (w * 0.085).clamp(56.0, 78.0)
+    } else {
+        0.0
+    };
+    let size_w = if show_publisher {
+        (w * 0.11).clamp(64.0, 96.0)
+    } else {
+        (w * 0.22).clamp(54.0, 76.0)
+    };
+    let date_w = if show_date {
+        (w * 0.105).clamp(74.0, 98.0)
+    } else {
+        0.0
+    };
+    let rem_w = (w - chk_w - act_w - type_w - size_w - date_w).max(60.0);
+    let (name_w, pub_w) = if show_publisher {
+        let nw = (rem_w * 0.62).max(100.0).min(rem_w - 60.0);
+        (nw, (rem_w - nw).max(0.0))
+    } else {
+        (rem_w, 0.0)
+    };
+    let x_name = chk_w;
+    let x_pub = x_name + name_w;
+    let x_type = x_pub + pub_w;
+    let x_size = x_type + type_w;
+    let x_date = x_size + size_w;
+    UninstallerCols {
+        chk_w,
+        name_w,
+        pub_w,
+        type_w,
+        size_w,
+        date_w,
+        act_w,
+        show_publisher,
+        show_type,
+        show_date,
+        x_name,
+        x_pub,
+        x_type,
+        x_size,
+        x_date,
+    }
+}
+
 pub fn render(
     app: &mut TrixApp,
     ui: &mut egui::Ui,
@@ -726,54 +808,65 @@ pub fn render(
         .count();
     let total_bytes: u64 = app.installed_apps.iter().map(|a| a.size_bytes).sum();
 
-    // Header row
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(tr(lang, "Удаление программ", "Uninstall Apps"))
-                    .font(font_bold(24.0))
-                    .color(palette.text_primary),
-            );
-            ui.add_space(2.0);
-            let sub = if app.is_loading_apps {
-                tr(
-                    lang,
-                    "Сканирование установленных программ...",
-                    "Scanning installed applications...",
-                )
-                .to_string()
-            } else {
-                let sz = format_bytes_lang(total_bytes, lang);
-                match (lang, total_leftovers > 0) {
-                    (Language::Ru, true) => {
-                        format!("Всего программ: {total_all} (системных: {total_sys}, следов: {total_leftovers}) • {sz}")
-                    }
-                    (Language::Ru, false) => {
-                        format!("Всего программ: {total_all} (системных: {total_sys}) • {sz}")
-                    }
-                    (Language::En, true) => {
-                        format!("Total apps: {total_all} (system: {total_sys}, traces: {total_leftovers}) • {sz}")
-                    }
-                    (Language::En, false) => {
-                        format!("Total apps: {total_all} (system: {total_sys}) • {sz}")
-                    }
-                }
-            };
-            ui.label(
-                RichText::new(sub)
-                    .font(font_regular(12.5))
-                    .color(palette.text_muted),
-            );
-        });
+    let sub = if app.is_loading_apps {
+        tr(
+            lang,
+            "Сканирование установленных программ...",
+            "Scanning installed applications...",
+        )
+        .to_string()
+    } else {
+        let sz = format_bytes_lang(total_bytes, lang);
+        match (lang, total_leftovers > 0) {
+            (Language::Ru, true) => {
+                format!("Всего программ: {total_all} (системных: {total_sys}, следов: {total_leftovers}) • {sz}")
+            }
+            (Language::Ru, false) => {
+                format!("Всего программ: {total_all} (системных: {total_sys}) • {sz}")
+            }
+            (Language::En, true) => {
+                format!("Total apps: {total_all} (system: {total_sys}, traces: {total_leftovers}) • {sz}")
+            }
+            (Language::En, false) => {
+                format!("Total apps: {total_all} (system: {total_sys}) • {sz}")
+            }
+        }
+    };
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // 1. Refresh button
-            let refresh_label = if app.is_loading_apps {
-                tr(lang, "Загрузка...", "Loading...")
-            } else {
-                tr(lang, "Обновить", "Refresh")
-            };
-            let refresh_w = if app.is_loading_apps { 114.0 } else { 108.0 };
+    let hdr_avail_w = ui.available_width();
+    let stack_hdr = hdr_avail_w < 670.0;
+    let mut trigger_refresh = false;
+    let mut toggle_sys = false;
+    let mut toggle_leftovers = false;
+    let mut cycle_view = false;
+    let mut draw_hdr_controls = |ui: &mut egui::Ui, right_to_left: bool| {
+        let refresh_label = if app.is_loading_apps {
+            tr(lang, "Загрузка...", "Loading...")
+        } else {
+            tr(lang, "Обновить", "Refresh")
+        };
+        let refresh_w = if app.is_loading_apps { 114.0 } else { 108.0 };
+        let sys_label = tr(lang, "Системные", "System");
+        let sys_w = if matches!(lang, Language::Ru) {
+            104.0
+        } else {
+            82.0
+        };
+        let trc_label = if total_leftovers > 0 {
+            match lang {
+                Language::Ru => format!("Следы ({total_leftovers})"),
+                Language::En => format!("Traces ({total_leftovers})"),
+            }
+        } else {
+            tr(lang, "Следы", "Traces").to_string()
+        };
+        let trc_w = if total_leftovers > 0 {
+            if matches!(lang, Language::Ru) { 104.0 } else { 98.0 }
+        } else {
+            76.0
+        };
+
+        let draw_refresh = |ui: &mut egui::Ui, next_hovered: &mut Option<HoverInfo>| {
             let (ref_rect, ref_resp) =
                 ui.allocate_exact_size(egui::vec2(refresh_w, 34.0), egui::Sense::click());
             let ref_resp = if !app.is_loading_apps {
@@ -832,22 +925,15 @@ pub fn render(
                     .to_string(),
                     warning: None,
                     risk: RiskLevel::Safe,
+                    deletion_safety: None,
+                    cyber_verdict: None,
                     detail: None,
                 });
             }
-            if !app.is_loading_apps && ref_resp.clicked() {
-                app.start_load_apps(ui.ctx());
-            }
+            !app.is_loading_apps && ref_resp.clicked()
+        };
 
-            ui.add_space(8.0);
-
-            // 2. System grouping button (splits list into 2 parts, puts system on top!)
-            let sys_label = tr(lang, "Системные", "System");
-            let sys_w = if matches!(lang, Language::Ru) {
-                104.0
-            } else {
-                82.0
-            };
+        let draw_sys = |ui: &mut egui::Ui, next_hovered: &mut Option<HoverInfo>| {
             let (sys_rect, sys_resp) =
                 ui.allocate_exact_size(egui::vec2(sys_w, 34.0), egui::Sense::click());
             let sys_resp = sys_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -908,29 +994,15 @@ pub fn render(
                         .to_string(),
                     ),
                     risk: RiskLevel::Caution,
+                    deletion_safety: None,
+                    cyber_verdict: None,
                     detail: None,
                 });
             }
-            if sys_resp.clicked() {
-                app.group_system_top = !app.group_system_top;
-            }
+            sys_resp.clicked()
+        };
 
-            ui.add_space(8.0);
-
-            // 2b. Leftover traces grouping button ("Следы") right next to "Системные"
-            let trc_label = if total_leftovers > 0 {
-                match lang {
-                    Language::Ru => format!("Следы ({total_leftovers})"),
-                    Language::En => format!("Traces ({total_leftovers})"),
-                }
-            } else {
-                tr(lang, "Следы", "Traces").to_string()
-            };
-            let trc_w = if total_leftovers > 0 {
-                if matches!(lang, Language::Ru) { 104.0 } else { 98.0 }
-            } else {
-                76.0
-            };
+        let draw_trc = |ui: &mut egui::Ui, next_hovered: &mut Option<HoverInfo>| {
             let (trc_btn_rect, trc_btn_resp) =
                 ui.allocate_exact_size(egui::vec2(trc_w, 34.0), egui::Sense::click());
             let trc_btn_resp = trc_btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -965,7 +1037,7 @@ pub fn render(
             ui.painter().text(
                 trc_btn_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                trc_label,
+                &trc_label,
                 font_semibold(12.2),
                 if app.group_leftovers_top || (total_leftovers > 0 && trc_btn_resp.hovered()) {
                     palette.warning
@@ -996,16 +1068,15 @@ pub fn render(
                         .to_string(),
                     ),
                     risk: RiskLevel::Caution,
+                    deletion_safety: None,
+                    cyber_verdict: None,
                     detail: None,
                 });
             }
-            if trc_btn_resp.clicked() {
-                app.group_leftovers_top = !app.group_leftovers_top;
-            }
+            trc_btn_resp.clicked()
+        };
 
-            ui.add_space(8.0);
-
-            // 3. Miniature view-mode cycle button (Standard / Large / Grid)
+        let draw_vm = |ui: &mut egui::Ui, next_hovered: &mut Option<HoverInfo>| {
             let (vm_rect, vm_resp) =
                 ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
             let vm_resp = vm_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1058,14 +1129,111 @@ pub fn render(
                     },
                     warning: None,
                     risk: RiskLevel::Safe,
+                    deletion_safety: None,
+                    cyber_verdict: None,
                     detail: None,
                 });
             }
-            if vm_resp.clicked() {
-                app.app_view_mode = app.app_view_mode.next();
+            vm_resp.clicked()
+        };
+
+        if right_to_left {
+            if draw_refresh(ui, next_hovered) {
+                trigger_refresh = true;
             }
+            ui.add_space(6.0);
+            if draw_sys(ui, next_hovered) {
+                toggle_sys = true;
+            }
+            ui.add_space(6.0);
+            if draw_trc(ui, next_hovered) {
+                toggle_leftovers = true;
+            }
+            ui.add_space(6.0);
+            if draw_vm(ui, next_hovered) {
+                cycle_view = true;
+            }
+        } else {
+            if draw_vm(ui, next_hovered) {
+                cycle_view = true;
+            }
+            if draw_trc(ui, next_hovered) {
+                toggle_leftovers = true;
+            }
+            if draw_sys(ui, next_hovered) {
+                toggle_sys = true;
+            }
+            if draw_refresh(ui, next_hovered) {
+                trigger_refresh = true;
+            }
+        }
+    };
+
+    if stack_hdr {
+        ui.label(
+            RichText::new(tr(lang, "Удаление программ", "Uninstall Apps"))
+                .font(font_bold(24.0))
+                .color(palette.text_primary),
+        );
+        ui.add_space(2.0);
+        let sg = layout_single_line_ellipsis(
+            ui.painter(),
+            &sub,
+            font_regular(12.3),
+            palette.text_muted,
+            hdr_avail_w,
+        );
+        let (sr, sresp) =
+            ui.allocate_exact_size(egui::vec2(hdr_avail_w, sg.size().y.max(16.0)), egui::Sense::hover());
+        ui.painter().galley(sr.min, sg, palette.text_muted);
+        sresp.on_hover_text(&sub);
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.y = 6.0;
+            draw_hdr_controls(ui, false);
         });
-    });
+    } else {
+        ui.horizontal(|ui| {
+            let sub_max = (hdr_avail_w - 375.0).max(120.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, "Удаление программ", "Uninstall Apps"))
+                        .font(font_bold(24.0))
+                        .color(palette.text_primary),
+                );
+                ui.add_space(2.0);
+                let sg = layout_single_line_ellipsis(
+                    ui.painter(),
+                    &sub,
+                    font_regular(12.5),
+                    palette.text_muted,
+                    sub_max,
+                );
+                let (sr, sresp) = ui.allocate_exact_size(
+                    egui::vec2(sg.size().x.min(sub_max), sg.size().y.max(16.0)),
+                    egui::Sense::hover(),
+                );
+                ui.painter().galley(sr.min, sg, palette.text_muted);
+                sresp.on_hover_text(&sub);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_hdr_controls(ui, true);
+            });
+        });
+    }
+    if trigger_refresh {
+        app.start_load_apps(ui.ctx());
+    }
+    if toggle_sys {
+        app.group_system_top = !app.group_system_top;
+    }
+    if toggle_leftovers {
+        app.group_leftovers_top = !app.group_leftovers_top;
+    }
+    if cycle_view {
+        app.app_view_mode = app.app_view_mode.next();
+    }
 
     ui.add_space(10.0);
 
@@ -1100,6 +1268,8 @@ pub fn render(
                 .to_string(),
                 warning: None,
                 risk: RiskLevel::Safe,
+                deletion_safety: None,
+                cyber_verdict: None,
                 detail: None,
             });
         }
@@ -1176,8 +1346,9 @@ pub fn render(
         lang,
     );
 
-    let bottom_bar_h = 56.0;
-    let table_card_h = (ui.available_height() - bottom_bar_h).max(160.0);
+    let stack_bottom = ui.available_width() < 700.0;
+    let bottom_bar_h = if stack_bottom { 86.0 } else { 56.0 };
+    let table_card_h = (ui.available_height() - bottom_bar_h).max(140.0);
     let mut actions: Vec<AppRowAction> = Vec::new();
 
     egui::Frame::new()
@@ -1194,14 +1365,14 @@ pub fn render(
             };
             let body_h = (table_card_h - hdr_h - 24.0).max(80.0);
 
-            let chk_w = 30.0_f32;
-            let act_w = 68.0_f32;
-            let type_w = (table_w * 0.085).clamp(60.0, 78.0);
-            let size_w = (table_w * 0.105).clamp(72.0, 96.0);
-            let date_w = (table_w * 0.105).clamp(78.0, 98.0);
-            let rem_w = (table_w - chk_w - act_w - type_w - size_w - date_w).max(150.0);
-            let name_w = (rem_w * 0.62).max(110.0);
-            let pub_w = (rem_w - name_w).max(65.0);
+            let ucols = compute_uninstaller_columns(table_w);
+            let chk_w = ucols.chk_w;
+            let _act_w = ucols.act_w;
+            let type_w = ucols.type_w;
+            let size_w = ucols.size_w;
+            let date_w = ucols.date_w;
+            let name_w = ucols.name_w;
+            let pub_w = ucols.pub_w;
 
             // Column headers (Standard & Large views)
             if hdr_h > 0.0 {
@@ -1214,19 +1385,52 @@ pub fn render(
                     ],
                     Stroke::new(1.0_f32, palette.border_subtle),
                 );
-                let x_name = hdr_rect.left() + chk_w;
-                let x_pub = x_name + name_w;
-                let x_type = x_pub + pub_w;
-                let x_size = x_type + type_w;
-                let x_date = x_size + size_w;
-
-                let cols = [
-                    (AppSortCol::Name, x_name, name_w, tr(lang, "Программа", "Application"), tr(lang, "Сортировать по названию программы.", "Sort by app name."), false),
-                    (AppSortCol::Publisher, x_pub, pub_w, tr(lang, "Издатель", "Publisher"), tr(lang, "Сортировать по издателю.", "Sort by publisher."), false),
-                    (AppSortCol::Type, x_type, type_w, tr(lang, "Тип", "Type"), tr(lang, "Сортировать по типу установщика.", "Sort by installer type."), false),
-                    (AppSortCol::Size, x_size, size_w, tr(lang, "Размер", "Size"), tr(lang, "Сортировать по размеру программы.", "Sort by app size."), true),
-                    (AppSortCol::Date, x_date, date_w, tr(lang, "Дата", "Date"), tr(lang, "Сортировать по дате установки.", "Sort by install date."), true),
-                ];
+                let mut cols: Vec<(AppSortCol, f32, f32, &str, &str, bool)> = vec![(
+                    AppSortCol::Name,
+                    hdr_rect.left() + ucols.x_name,
+                    name_w,
+                    tr(lang, "Программа", "Application"),
+                    tr(lang, "Сортировать по названию программы.", "Sort by app name."),
+                    false,
+                )];
+                if ucols.show_publisher {
+                    cols.push((
+                        AppSortCol::Publisher,
+                        hdr_rect.left() + ucols.x_pub,
+                        pub_w,
+                        tr(lang, "Издатель", "Publisher"),
+                        tr(lang, "Сортировать по издателю.", "Sort by publisher."),
+                        false,
+                    ));
+                }
+                if ucols.show_type {
+                    cols.push((
+                        AppSortCol::Type,
+                        hdr_rect.left() + ucols.x_type,
+                        type_w,
+                        tr(lang, "Тип", "Type"),
+                        tr(lang, "Сортировать по типу установщика.", "Sort by installer type."),
+                        false,
+                    ));
+                }
+                cols.push((
+                    AppSortCol::Size,
+                    hdr_rect.left() + ucols.x_size,
+                    size_w,
+                    tr(lang, "Размер", "Size"),
+                    tr(lang, "Сортировать по размеру программы.", "Sort by app size."),
+                    true,
+                ));
+                if ucols.show_date {
+                    cols.push((
+                        AppSortCol::Date,
+                        hdr_rect.left() + ucols.x_date,
+                        date_w,
+                        tr(lang, "Дата", "Date"),
+                        tr(lang, "Сортировать по дате установки.", "Sort by install date."),
+                        true,
+                    ));
+                }
                 for (col_id, x, w, title, desc, right_align) in cols {
                     let c_rect = Rect::from_min_size(egui::pos2(x, hdr_rect.top()), egui::vec2(w, hdr_h));
                     let c_resp = ui
@@ -1258,6 +1462,8 @@ pub fn render(
                             description: desc.to_string(),
                             warning: None,
                             risk: RiskLevel::Safe,
+                            deletion_safety: None,
+                            cyber_verdict: None,
                             detail: None,
                         });
                     }
@@ -1324,7 +1530,7 @@ pub fn render(
                     .show(ui, |ui| {
                         let gap = 8.0_f32;
                         let usable_w = ui.available_width();
-                        let cols = ((usable_w + gap) / 215.0).floor().clamp(2.0, 5.0) as usize;
+                        let cols = ((usable_w + gap) / 215.0).floor().clamp(1.0, 5.0) as usize;
                         let card_w = ((usable_w - gap * (cols as f32 - 1.0)) / cols as f32).max(150.0);
                         let card_h = 92.0_f32;
 
@@ -1689,37 +1895,41 @@ pub fn render(
                                 ui.painter().galley(egui::pos2(text_x, row_rect.center().y - name_g.size().y * 0.5), name_g, name_col);
                             }
 
-                            // Publisher
-                            let pub_str = if item.publisher.is_empty() { "—" } else { item.publisher.as_str() };
-                            let pub_g = layout_single_line_ellipsis(ui.painter(), pub_str, font_regular(11.8), palette.text_secondary, (pub_w - 12.0).max(30.0));
-                            ui.painter().galley(egui::pos2(row_rect.left() + x_off_pub + 8.0, row_rect.center().y - pub_g.size().y * 0.5), pub_g, palette.text_secondary);
+                            // Publisher (hidden on narrow windows)
+                            if ucols.show_publisher {
+                                let pub_str = if item.publisher.is_empty() { "—" } else { item.publisher.as_str() };
+                                let pub_g = layout_single_line_ellipsis(ui.painter(), pub_str, font_regular(11.8), palette.text_secondary, (pub_w - 12.0).max(30.0));
+                                ui.painter().galley(egui::pos2(row_rect.left() + x_off_pub + 8.0, row_rect.center().y - pub_g.size().y * 0.5), pub_g, palette.text_secondary);
+                            }
 
-                            // Type badge
-                            let badge_rect = Rect::from_min_size(
-                                egui::pos2(row_rect.left() + x_off_type + 6.0, row_rect.center().y - 10.0),
-                                egui::vec2((type_w - 12.0).clamp(42.0, 62.0), 20.0),
-                            );
-                            let badge_tint = if item.is_system_component || item.is_leftover_only {
-                                palette.warning
-                            } else {
-                                palette.accent
-                            };
-                            ui.painter().rect_filled(
-                                badge_rect,
-                                CornerRadius::same(5),
-                                Color32::from_rgba_unmultiplied(badge_tint.r(), badge_tint.g(), badge_tint.b(), if palette.is_dark { 30 } else { 22 }),
-                            );
-                            ui.painter().text(
-                                badge_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                item.installer_kind.badge_label_for(lang),
-                                font_semibold(10.5),
-                                if item.is_system_component || item.is_leftover_only {
+                            // Type badge (hidden on narrow windows)
+                            if ucols.show_type {
+                                let badge_rect = Rect::from_min_size(
+                                    egui::pos2(row_rect.left() + x_off_type + 6.0, row_rect.center().y - 10.0),
+                                    egui::vec2((type_w - 12.0).clamp(42.0, 62.0), 20.0),
+                                );
+                                let badge_tint = if item.is_system_component || item.is_leftover_only {
                                     palette.warning
                                 } else {
-                                    palette.accent_hover
-                                },
-                            );
+                                    palette.accent
+                                };
+                                ui.painter().rect_filled(
+                                    badge_rect,
+                                    CornerRadius::same(5),
+                                    Color32::from_rgba_unmultiplied(badge_tint.r(), badge_tint.g(), badge_tint.b(), if palette.is_dark { 30 } else { 22 }),
+                                );
+                                ui.painter().text(
+                                    badge_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    item.installer_kind.badge_label_for(lang),
+                                    font_semibold(10.5),
+                                    if item.is_system_component || item.is_leftover_only {
+                                        palette.warning
+                                    } else {
+                                        palette.accent_hover
+                                    },
+                                );
+                            }
 
                             // Size
                             let size_str = if item.size_bytes == 0 {
@@ -1742,13 +1952,15 @@ pub fn render(
                                 palette.text_secondary,
                             );
 
-                            // Date
-                            let dt_g = layout_single_line_ellipsis(ui.painter(), &item.install_date_display, font_regular(11.5), palette.text_muted, (date_w - 10.0).max(30.0));
-                            ui.painter().galley(
-                                egui::pos2(row_rect.left() + x_off_date + date_w - 8.0 - dt_g.size().x, row_rect.center().y - dt_g.size().y * 0.5),
-                                dt_g,
-                                palette.text_muted,
-                            );
+                            // Date (hidden on narrow windows)
+                            if ucols.show_date {
+                                let dt_g = layout_single_line_ellipsis(ui.painter(), &item.install_date_display, font_regular(11.5), palette.text_muted, (date_w - 10.0).max(30.0));
+                                ui.painter().galley(
+                                    egui::pos2(row_rect.left() + x_off_date + date_w - 8.0 - dt_g.size().x, row_rect.center().y - dt_g.size().y * 0.5),
+                                    dt_g,
+                                    palette.text_muted,
+                                );
+                            }
 
                             // Folder + Traces cube icons
                             let fcol = if !folder_exists {
@@ -1850,14 +2062,18 @@ pub fn render(
         }
     }
 
+    let mut toggle_mode: Option<bool> = None;
+    let mut toggle_fast = false;
+    let mut toggle_skip = false;
+    let mut open_traces_sid: Option<String> = None;
     egui::Frame::new()
         .fill(palette.bg_card)
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                // Mode segmented control: Standard vs Force
+            ui.set_width(ui.available_width());
+            let mut draw_modes = |ui: &mut egui::Ui, next_hovered: &mut Option<HoverInfo>| {
                 let modes = [
                     (false, tr(lang, "Стандартный", "Standard"), tr(lang, "Штатный деинсталлятор программы через Windows Job Object (ждёт закрытия всех дочерних процессов), затем безопасный поиск следов.", "Runs the app's native uninstaller inside a Windows Job Object, then scans leftovers.")),
                     (true, tr(lang, "Принудительный", "Force"), tr(lang, "Принудительное удаление: без стандартного деинсталлятора. Сразу сканирует следы программы и открывает план очистки.", "Force remove: without running the native uninstaller. Scans traces directly for review.")),
@@ -1898,17 +2114,16 @@ pub fn render(
                             description: desc.to_string(),
                             warning: is_force.then(|| tr(lang, "Не запускает штатный деинсталлятор — используйте, если он сломан или зависает.", "Skips native uninstaller — use only if it is broken.").to_string()),
                             risk: if is_force { RiskLevel::Danger } else { RiskLevel::Safe },
+                            deletion_safety: None,
+                            cyber_verdict: None,
                             detail: None,
                         });
                     }
                     if r.clicked() {
-                        app.uninstall_force_mode = is_force;
+                        toggle_mode = Some(is_force);
                     }
                 }
-
-                // Sub-options when Standard mode is active (matching Screen 1!)
                 if !app.uninstall_force_mode {
-                    ui.add_space(6.0);
                     for (flag_idx, active, label, desc, warn, risk) in [
                         (
                             0u8,
@@ -1962,28 +2177,31 @@ pub fn render(
                                 description: desc.to_string(),
                                 warning: warn.map(String::from),
                                 risk,
+                                deletion_safety: None,
+                                cyber_verdict: None,
                                 detail: None,
                             });
                         }
                         if r.clicked() {
                             if flag_idx == 0 {
-                                app.uninstall_fast_silent = !app.uninstall_fast_silent;
+                                toggle_fast = true;
                             } else {
-                                app.uninstall_skip_traces = !app.uninstall_skip_traces;
+                                toggle_skip = true;
                             }
                         }
                     }
                 }
+            };
 
-                // Right side: Reg Organizer-style trace counters + "Показать следы"
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(ref sid) = selected_id {
-                        let is_loading = app.traces_loading_ids.contains(sid);
-                        let cached_counts = app
-                            .app_traces_cache
-                            .get(sid)
-                            .map(|rep| (rep.registry_count, rep.disk_count));
+            let mut draw_traces_status = |ui: &mut egui::Ui, next_hovered: &mut Option<HoverInfo>, rtl: bool| {
+                if let Some(ref sid) = selected_id {
+                    let is_loading = app.traces_loading_ids.contains(sid);
+                    let cached_counts = app
+                        .app_traces_cache
+                        .get(sid)
+                        .map(|rep| (rep.registry_count, rep.disk_count));
 
+                    let mut draw_link = |ui: &mut egui::Ui, next_hovered: &mut Option<HoverInfo>| {
                         let link_btn = ui
                             .add(
                                 egui::Button::new(
@@ -2005,17 +2223,21 @@ pub fn render(
                                 .to_string(),
                                 warning: None,
                                 risk: RiskLevel::Safe,
+                                deletion_safety: None,
+                                cyber_verdict: None,
                                 detail: None,
                             });
                         }
                         if link_btn.clicked() {
-                            app.request_app_traces(sid, true, false, ui.ctx());
+                            open_traces_sid = Some(sid.clone());
                         }
+                    };
 
+                    if rtl {
+                        draw_link(ui, next_hovered);
                         ui.add_space(6.0);
                         ui.label(RichText::new("|").color(palette.border));
                         ui.add_space(6.0);
-
                         if is_loading && cached_counts.is_none() {
                             ui.label(
                                 RichText::new(tr(lang, "Поиск следов...", "Scanning traces..."))
@@ -2030,11 +2252,9 @@ pub fn render(
                             ui.label(RichText::new(d_txt).font(font_semibold(11.8)).color(palette.text_primary));
                             let (fi_r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                             icons::paint_folder_icon(ui.painter(), fi_r.center(), 12.5, palette.warning);
-
                             ui.add_space(4.0);
                             ui.label(RichText::new("|").color(palette.border));
                             ui.add_space(4.0);
-
                             let r_txt = match lang {
                                 Language::Ru => format!("Реестр: {reg_c}"),
                                 Language::En => format!("Registry: {reg_c}"),
@@ -2044,19 +2264,78 @@ pub fn render(
                             icons::paint_registry_icon(ui.painter(), ri_r.center(), 12.5, palette.accent_hover);
                         }
                     } else {
-                        ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "Выберите программу для просмотра следов",
-                                "Select an app to view its traces",
-                            ))
-                            .font(font_regular(11.5))
-                            .color(palette.text_muted),
-                        );
+                        if is_loading && cached_counts.is_none() {
+                            ui.label(
+                                RichText::new(tr(lang, "Поиск следов...", "Scanning traces..."))
+                                    .font(font_regular(11.5))
+                                    .color(palette.text_muted),
+                            );
+                        } else if let Some((reg_c, disk_c)) = cached_counts {
+                            let r_txt = match lang {
+                                Language::Ru => format!("Реестр: {reg_c}"),
+                                Language::En => format!("Registry: {reg_c}"),
+                            };
+                            let (ri_r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                            icons::paint_registry_icon(ui.painter(), ri_r.center(), 12.5, palette.accent_hover);
+                            ui.label(RichText::new(r_txt).font(font_semibold(11.8)).color(palette.text_primary));
+                            ui.label(RichText::new("|").color(palette.border));
+                            let d_txt = match lang {
+                                Language::Ru => format!("Диски: {disk_c}"),
+                                Language::En => format!("Disk: {disk_c}"),
+                            };
+                            let (fi_r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                            icons::paint_folder_icon(ui.painter(), fi_r.center(), 12.5, palette.warning);
+                            ui.label(RichText::new(d_txt).font(font_semibold(11.8)).color(palette.text_primary));
+                            ui.label(RichText::new("|").color(palette.border));
+                        }
+                        draw_link(ui, next_hovered);
                     }
+                } else {
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "Выберите программу для просмотра следов",
+                            "Select an app to view its traces",
+                        ))
+                        .font(font_regular(11.5))
+                        .color(palette.text_muted),
+                    );
+                }
+            };
+
+            if stack_bottom {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    draw_modes(ui, next_hovered);
                 });
-            });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    draw_traces_status(ui, next_hovered, false);
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    draw_modes(ui, next_hovered);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        draw_traces_status(ui, next_hovered, true);
+                    });
+                });
+            }
         });
+    if let Some(m) = toggle_mode {
+        app.uninstall_force_mode = m;
+    }
+    if toggle_fast {
+        app.uninstall_fast_silent = !app.uninstall_fast_silent;
+    }
+    if toggle_skip {
+        app.uninstall_skip_traces = !app.uninstall_skip_traces;
+    }
+    if let Some(sid) = open_traces_sid {
+        app.request_app_traces(&sid, true, false, ui.ctx());
+    }
 
     if next_hovered.is_none() {
         if let Some(ref sid) = app.selected_app_id {
@@ -2701,8 +2980,7 @@ pub fn render_traces_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Them
     };
     let lang = app.config.language;
     let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 36.0).clamp(480.0, 940.0);
-    let modal_h = (screen.height() - 36.0).clamp(380.0, 620.0);
+    let (modal_w, modal_h) = fit_modal_size(screen, 920.0, 620.0, 300.0, 260.0);
 
     let mut is_open = true;
     let mut close_clicked = false;
@@ -2717,7 +2995,7 @@ pub fn render_traces_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Them
     .id(egui::Id::new("program_traces_modal"))
     .collapsible(false)
     .resizable(false)
-    .constrain(true)
+    .constrain_to(screen.shrink(12.0))
     .open(&mut is_open)
     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
     .fixed_size([modal_w, modal_h])
@@ -2731,54 +3009,86 @@ pub fn render_traces_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Them
             .inner_margin(Margin::same(16)),
     )
     .show(ctx, |ui| {
-        let inner_w = (modal_w - 32.0).max(400.0);
+        let inner_w = (modal_w - 32.0).max(240.0);
         ui.set_width(inner_w);
         ui.set_max_width(inner_w);
 
-        // Header line (ellipsized app name + counts)
-        ui.horizontal(|ui| {
-            let counts_str = state.report.as_ref().map(|rep| match lang {
-                Language::Ru => format!(
-                    "Реестр: {} (ключей: {}, парам.: {})  •  Диски: {}  •  {}",
-                    rep.registry_count,
-                    rep.registry_keys_count,
-                    rep.registry_values_count,
-                    rep.disk_count,
-                    format_bytes_lang(rep.total_bytes, lang)
-                ),
-                Language::En => format!(
-                    "Registry: {} (keys: {}, vals: {})  •  Disk: {}  •  {}",
-                    rep.registry_count,
-                    rep.registry_keys_count,
-                    rep.registry_values_count,
-                    rep.disk_count,
-                    format_bytes_lang(rep.total_bytes, lang)
-                ),
-            });
-            let counts_reserve = if counts_str.is_some() { 340.0 } else { 0.0 };
-            let name_max = (inner_w - counts_reserve).max(120.0);
+        // Header line (ellipsized app name + counts, wrapping onto 2 lines when narrow)
+        let counts_str = state.report.as_ref().map(|rep| match lang {
+            Language::Ru => format!(
+                "Реестр: {} (ключей: {}, парам.: {})  •  Диски: {}  •  {}",
+                rep.registry_count,
+                rep.registry_keys_count,
+                rep.registry_values_count,
+                rep.disk_count,
+                format_bytes_lang(rep.total_bytes, lang)
+            ),
+            Language::En => format!(
+                "Registry: {} (keys: {}, vals: {})  •  Disk: {}  •  {}",
+                rep.registry_count,
+                rep.registry_keys_count,
+                rep.registry_values_count,
+                rep.disk_count,
+                format_bytes_lang(rep.total_bytes, lang)
+            ),
+        });
+        if inner_w < 600.0 {
             let ng = layout_single_line_ellipsis(
                 ui.painter(),
                 &state.app_name,
-                font_bold(16.0),
+                font_bold(15.5),
                 palette.text_primary,
-                name_max,
+                inner_w,
             );
-            let (nr, _) =
-                ui.allocate_exact_size(egui::vec2(ng.size().x.min(name_max), 22.0), egui::Sense::hover());
-            ui.painter()
-                .galley(egui::pos2(nr.left(), nr.center().y - ng.size().y * 0.5), ng, palette.text_primary);
-
+            let (nr, nresp) = ui.allocate_exact_size(
+                egui::vec2(inner_w, ng.size().y.max(20.0)),
+                egui::Sense::hover(),
+            );
+            ui.painter().galley(nr.min, ng, palette.text_primary);
+            nresp.on_hover_text(&state.app_name);
             if let Some(s) = counts_str {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
+                ui.add(
+                    egui::Label::new(
                         RichText::new(s)
-                            .font(font_semibold(11.5))
+                            .font(font_semibold(11.3))
                             .color(palette.text_secondary),
-                    );
-                });
+                    )
+                    .wrap(),
+                );
             }
-        });
+        } else {
+            ui.horizontal(|ui| {
+                let counts_reserve = if counts_str.is_some() { 340.0 } else { 0.0 };
+                let name_max = (inner_w - counts_reserve).max(120.0);
+                let ng = layout_single_line_ellipsis(
+                    ui.painter(),
+                    &state.app_name,
+                    font_bold(16.0),
+                    palette.text_primary,
+                    name_max,
+                );
+                let (nr, nresp) = ui.allocate_exact_size(
+                    egui::vec2(ng.size().x.min(name_max), 22.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().galley(
+                    egui::pos2(nr.left(), nr.center().y - ng.size().y * 0.5),
+                    ng,
+                    palette.text_primary,
+                );
+                nresp.on_hover_text(&state.app_name);
+
+                if let Some(s) = counts_str {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(s)
+                                .font(font_semibold(11.5))
+                                .color(palette.text_secondary),
+                        );
+                    });
+                }
+            });
+        }
 
         ui.add_space(8.0);
 
@@ -2974,15 +3284,20 @@ pub fn render_traces_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Them
                 let tree = build_reg_tree(&filtered_items);
 
                 let gap = 10.0_f32;
-                let left_w = ((inner_w - gap) * 0.45).max(180.0);
-                let right_w = (inner_w - gap - left_w).max(200.0);
+                let stack_reg = inner_w < 540.0;
+                let (left_w, left_h, right_w, right_h) = if stack_reg {
+                    let top_h = ((body_h - gap) * 0.48).max(90.0);
+                    let bot_h = (body_h - gap - top_h).max(90.0);
+                    (inner_w, top_h, inner_w, bot_h)
+                } else {
+                    let lw = ((inner_w - gap) * 0.45).clamp(140.0, (inner_w - gap - 140.0).max(140.0));
+                    let rw = (inner_w - gap - lw).max(120.0);
+                    (lw, body_h, rw, body_h)
+                };
 
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-
-                    // Left pane — explicit top_down layout!
+                let mut draw_left_pane = |ui: &mut egui::Ui| -> Option<String> {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(left_w, body_h),
+                        egui::vec2(left_w, left_h),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
                             ui.set_max_width(left_w);
@@ -2992,8 +3307,8 @@ pub fn render_traces_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Them
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::same(6))
                                 .show(ui, |ui| {
-                                    let li_w = (left_w - 14.0).max(120.0);
-                                    let li_h = (body_h - 14.0).max(100.0);
+                                    let li_w = (left_w - 14.0).max(100.0);
+                                    let li_h = (left_h - 14.0).max(70.0);
                                     ui.set_width(li_w);
                                     ui.set_max_width(li_w);
                                     ui.set_height(li_h);
@@ -3031,10 +3346,12 @@ pub fn render_traces_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Them
                                 });
                         },
                     );
+                    state.selected_reg_node.clone()
+                };
 
-                    // Right pane — explicit top_down layout!
+                let draw_right_pane = |ui: &mut egui::Ui, sel_path: Option<&str>| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(right_w, body_h),
+                        egui::vec2(right_w, right_h),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
                             ui.set_max_width(right_w);
@@ -3044,21 +3361,18 @@ pub fn render_traces_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Them
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::same(10))
                                 .show(ui, |ui| {
-                                    let ri_w = (right_w - 22.0).max(140.0);
-                                    let ri_h = (body_h - 22.0).max(100.0);
+                                    let ri_w = (right_w - 22.0).max(100.0);
+                                    let ri_h = (right_h - 22.0).max(70.0);
                                     ui.set_width(ri_w);
                                     ui.set_max_width(ri_w);
                                     ui.set_height(ri_h);
 
-                                    let sel_item = state
-                                        .selected_reg_node
-                                        .as_deref()
-                                        .and_then(|sp| {
-                                            report
-                                                .items
-                                                .iter()
-                                                .find(|it| it.path.eq_ignore_ascii_case(sp))
-                                        });
+                                    let sel_item = sel_path.and_then(|sp| {
+                                        report
+                                            .items
+                                            .iter()
+                                            .find(|it| it.path.eq_ignore_ascii_case(sp))
+                                    });
 
                                     if let Some(it) = sel_item {
                                         let cc = confidence_color(it.confidence, palette);
@@ -3224,7 +3538,18 @@ pub fn render_traces_modal(app: &mut TrixApp, ctx: &egui::Context, palette: Them
                                 });
                         },
                     );
-                });
+                };
+                if stack_reg {
+                    let sel_path = draw_left_pane(ui);
+                    ui.add_space(gap);
+                    draw_right_pane(ui, sel_path.as_deref());
+                } else {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let sel_path = draw_left_pane(ui);
+                        draw_right_pane(ui, sel_path.as_deref());
+                    });
+                }
             }
             TracesModalTab::FileSystem => {
                 let filtered_fs: Vec<TraceItem> = fs_items

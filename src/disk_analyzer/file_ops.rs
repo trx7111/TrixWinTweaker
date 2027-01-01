@@ -3,7 +3,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::disk_analyzer::model::{format_unix_datetime, ScanSnapshot};
+use crate::disk_analyzer::model::{format_unix_datetime, FileNodeState, ScanSnapshot};
 use crate::disk_analyzer::safety::{classify_path_safety, PathSafety};
 use crate::i18n::{format_size_unit, tr, Language, SizeUnit};
 use crate::tweaks::cleanup::open_folder_in_explorer;
@@ -497,19 +497,104 @@ fn estimate_size_quick(path: &Path, limit: usize) -> u64 {
     total
 }
 
-/// Moves a file or directory to the Windows Recycle Bin with hard system-path protection.
-pub fn delete_to_recycle_bin(path: &Path) -> Result<u64, String> {
+#[derive(Debug, Clone)]
+pub struct DeleteOutcome {
+    pub state: FileNodeState,
+    pub removed_items: usize,
+    #[allow(dead_code)]
+    pub bytes_affected: u64,
+    pub physically_freed_bytes: u64,
+    pub moved_to_recycle_bytes: u64,
+    pub warning: Option<String>,
+}
+
+/// Queries live free space on the volume containing `path_or_root` via `GetDiskFreeSpaceExW`.
+#[cfg(target_os = "windows")]
+pub fn query_volume_free_bytes(path_or_root: &str) -> Option<u64> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let clean = path_or_root.trim();
+    let b = clean.as_bytes();
+    let root = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        format!("{}:\\", b[0] as char)
+    } else if clean.starts_with('[') {
+        return None;
+    } else {
+        clean.to_string()
+    };
+    let w = wide_nul(&root);
+    let mut avail = 0u64;
+    let mut total = 0u64;
+    let mut total_free = 0u64;
+    let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut total_free) };
+    if ok != 0 {
+        Some(total_free)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn query_volume_free_bytes(_path_or_root: &str) -> Option<u64> {
+    None
+}
+
+/// Moves a file or directory to the Windows Recycle Bin with hard system-path protection
+/// and verifies the actual filesystem state afterwards.
+pub fn delete_to_recycle_bin(path: &Path) -> Result<DeleteOutcome, String> {
     if let Some(reason) = is_delete_blocked(path) {
         return Err(reason);
     }
-    if !path.exists() {
-        return Ok(0);
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(DeleteOutcome {
+            state: FileNodeState::Unavailable,
+            removed_items: 0,
+            bytes_affected: 0,
+            physically_freed_bytes: 0,
+            moved_to_recycle_bytes: 0,
+            warning: None,
+        });
     }
     let est = estimate_size_quick(path, 20_000);
-    if move_to_recycle_bin(path) {
-        Ok(est)
+    let ok = move_to_recycle_bin(path);
+    let still_exists = fs::symlink_metadata(path).is_ok();
+    if ok && !still_exists {
+        Ok(DeleteOutcome {
+            state: FileNodeState::MovedToRecycleBin,
+            removed_items: 1,
+            bytes_affected: est,
+            physically_freed_bytes: 0,
+            moved_to_recycle_bytes: est,
+            warning: None,
+        })
+    } else if !ok && !still_exists {
+        Ok(DeleteOutcome {
+            state: FileNodeState::Unavailable,
+            removed_items: 0,
+            bytes_affected: est,
+            physically_freed_bytes: 0,
+            moved_to_recycle_bytes: 0,
+            warning: Some("Объект исчез во время операции.".to_string()),
+        })
     } else {
-        Err(format!("Не удалось переместить в Корзину: {}", path.display()))
+        Ok(DeleteOutcome {
+            state: FileNodeState::Unconfirmed,
+            removed_items: 0,
+            bytes_affected: est,
+            physically_freed_bytes: 0,
+            moved_to_recycle_bytes: 0,
+            warning: Some(format!(
+                "Перемещение в Корзину не подтверждено — объект остался на диске: {}",
+                path.display()
+            )),
+        })
     }
 }
 
@@ -613,19 +698,50 @@ fn posix_delete_single(path: &Path) -> Result<(), String> {
 }
 
 /// Fast permanent deletion (`Shift+Del`) using `FileDispositionInfoEx` (`DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE`).
-/// Never follows symlinks/junctions and strictly enforces system-path blocklist.
-pub fn delete_permanently_fast(path: &Path) -> Result<(usize, u64), String> {
+/// Never follows symlinks/junctions, strictly enforces system-path blocklist, and verifies the real filesystem state.
+pub fn delete_permanently_fast(path: &Path) -> Result<DeleteOutcome, String> {
     if let Some(reason) = is_delete_blocked(path) {
         return Err(reason);
     }
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(_) => return Ok((0, 0)),
+        Err(_) => {
+            return Ok(DeleteOutcome {
+                state: FileNodeState::Unavailable,
+                removed_items: 0,
+                bytes_affected: 0,
+                physically_freed_bytes: 0,
+                moved_to_recycle_bytes: 0,
+                warning: None,
+            });
+        }
     };
     if !meta.is_dir() || meta.file_type().is_symlink() {
         let len = if meta.is_file() { meta.len() } else { 0 };
         posix_delete_single(path)?;
-        return Ok((1, len));
+        let still_exists = fs::symlink_metadata(path).is_ok();
+        return if !still_exists {
+            Ok(DeleteOutcome {
+                state: FileNodeState::PermanentlyDeleted,
+                removed_items: 1,
+                bytes_affected: len,
+                physically_freed_bytes: len,
+                moved_to_recycle_bytes: 0,
+                warning: None,
+            })
+        } else {
+            Ok(DeleteOutcome {
+                state: FileNodeState::Unconfirmed,
+                removed_items: 0,
+                bytes_affected: len,
+                physically_freed_bytes: 0,
+                moved_to_recycle_bytes: 0,
+                warning: Some(format!(
+                    "Файл остался на диске после удаления: {}",
+                    path.display()
+                )),
+            })
+        };
     }
 
     // Iterative post-order traversal avoids stack overflow on deeply nested trees
@@ -672,12 +788,36 @@ pub fn delete_permanently_fast(path: &Path) -> Result<(usize, u64), String> {
         }
     }
 
-    if let Some(err) = first_err {
-        if removed_count == 0 {
-            return Err(err);
+    let still_exists = fs::symlink_metadata(path).is_ok();
+    if let Some(err) = first_err.as_ref() {
+        if removed_count == 0 && still_exists {
+            return Err(err.clone());
         }
     }
-    Ok((removed_count, freed_bytes))
+    if !still_exists {
+        Ok(DeleteOutcome {
+            state: FileNodeState::PermanentlyDeleted,
+            removed_items: removed_count,
+            bytes_affected: freed_bytes,
+            physically_freed_bytes: freed_bytes,
+            moved_to_recycle_bytes: 0,
+            warning: None,
+        })
+    } else {
+        Ok(DeleteOutcome {
+            state: FileNodeState::Unconfirmed,
+            removed_items: removed_count,
+            bytes_affected: freed_bytes,
+            physically_freed_bytes: freed_bytes,
+            moved_to_recycle_bytes: 0,
+            warning: first_err.or_else(|| {
+                Some(format!(
+                    "Папка удалена не полностью — часть объектов осталась: {}",
+                    path.display()
+                ))
+            }),
+        })
+    }
 }
 
 fn csv_escape(s: &str) -> String {
@@ -820,10 +960,16 @@ mod tests {
         perms.set_readonly(true);
         let _ = fs::set_permissions(&ro_file, perms);
 
-        let (cnt, freed) = delete_permanently_fast(&base).expect("fast delete");
-        assert!(cnt >= 3, "expected deleted count >= 3, got {cnt}");
-        assert!(freed >= 15, "expected freed >= 15, got {freed}");
+        let outcome = delete_permanently_fast(&base).expect("fast delete");
+        assert_eq!(outcome.state, FileNodeState::PermanentlyDeleted);
+        assert!(outcome.removed_items >= 3, "expected deleted count >= 3, got {}", outcome.removed_items);
+        assert!(outcome.physically_freed_bytes >= 15, "expected freed >= 15, got {}", outcome.physically_freed_bytes);
         assert!(!base.exists(), "target tree must be completely removed");
+
+        let missing = delete_permanently_fast(&base).expect("missing file outcome");
+        assert_eq!(missing.state, FileNodeState::Unavailable);
+        let missing_rb = delete_to_recycle_bin(&base).expect("missing recycle outcome");
+        assert_eq!(missing_rb.state, FileNodeState::Unavailable);
     }
 
     #[test]

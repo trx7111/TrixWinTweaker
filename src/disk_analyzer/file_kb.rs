@@ -1,14 +1,589 @@
+use std::sync::{OnceLock, RwLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::disk_analyzer::safety::PathSafety;
 use crate::i18n::{tr, Language};
 use crate::tweaks::RiskLevel;
 
+/// Version of the serialized KB overlay bundle schema (`KbOverlayBundle`).
+pub const KB_SCHEMA_VERSION: u32 = 1;
+/// Built-in offline file knowledge base revision.
+pub const KB_DATA_VERSION: &str = "2026.05.1";
+/// Hard safety caps for user-imported compressed KB overlay bundles.
+pub const MAX_KB_COMPRESSED_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_KB_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+
+/// Independent risk axis #1: is it safe to delete this file or folder?
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum DeletionSafety {
+    SafeToDelete,
+    Caution,
+    NotRecommended,
+    Blocked,
+}
+
+impl DeletionSafety {
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            DeletionSafety::SafeToDelete => tr(lang, "Можно удалить", "Safe to delete"),
+            DeletionSafety::Caution => tr(lang, "Требуется осторожность", "Caution required"),
+            DeletionSafety::NotRecommended => {
+                tr(lang, "Удаление нежелательно", "Not recommended")
+            }
+            DeletionSafety::Blocked => tr(lang, "Удаление заблокировано", "Deletion blocked"),
+        }
+    }
+
+    pub fn from_path_safety(safety: &PathSafety) -> Self {
+        match safety {
+            PathSafety::Safe => DeletionSafety::SafeToDelete,
+            PathSafety::Caution { .. } => DeletionSafety::Caution,
+            PathSafety::Blocked { .. } => DeletionSafety::Blocked,
+        }
+    }
+
+    /// Returns the stricter of two deletion-safety classifications.
+    pub fn combine(a: Self, b: Self) -> Self {
+        a.max(b)
+    }
+
+    pub fn to_legacy_risk(self) -> RiskLevel {
+        match self {
+            DeletionSafety::SafeToDelete => RiskLevel::Safe,
+            DeletionSafety::Caution => RiskLevel::Caution,
+            DeletionSafety::NotRecommended | DeletionSafety::Blocked => RiskLevel::Danger,
+        }
+    }
+
+    fn from_legacy_system(risk: RiskLevel) -> Self {
+        match risk {
+            RiskLevel::Safe => DeletionSafety::SafeToDelete,
+            RiskLevel::Caution => DeletionSafety::Caution,
+            RiskLevel::Danger => DeletionSafety::Blocked,
+        }
+    }
+
+    fn from_legacy_soft(risk: RiskLevel) -> Self {
+        match risk {
+            RiskLevel::Safe => DeletionSafety::SafeToDelete,
+            RiskLevel::Caution => DeletionSafety::Caution,
+            RiskLevel::Danger => DeletionSafety::NotRecommended,
+        }
+    }
+}
+
+/// Independent risk axis #2: cybersecurity reputation / legitimacy assessment.
+/// Never conflates unknown files with malware, nor treats CIRCL hits or signatures alone as proof of safety.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CyberVerdict {
+    KnownThreat,
+    Suspicious,
+    KnownLegitimate,
+    NoThreatsFound,
+    InsufficientData,
+}
+
+impl CyberVerdict {
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            CyberVerdict::KnownThreat => tr(lang, "Известная угроза", "Known threat"),
+            CyberVerdict::Suspicious => tr(lang, "Подозрительный файл", "Suspicious file"),
+            CyberVerdict::KnownLegitimate => {
+                tr(lang, "Известный легитимный файл", "Known legitimate file")
+            }
+            CyberVerdict::NoThreatsFound => tr(lang, "Угроз не обнаружено", "No threats found"),
+            CyberVerdict::InsufficientData => tr(lang, "Недостаточно данных", "Insufficient data"),
+        }
+    }
+}
+
+/// Explains what evidence produced the current file identification (hash + metadata outrank filename alone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityBasis {
+    HashAndMetadata,
+    CatalogAndMetadata,
+    SignatureAndMetadata,
+    PeMetadataOnly,
+    KbNameOrPattern,
+    ExtensionOnly,
+    Unknown,
+}
+
+impl IdentityBasis {
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            IdentityBasis::HashAndMetadata => tr(lang, "SHA-256 + метаданные", "SHA-256 + metadata"),
+            IdentityBasis::CatalogAndMetadata => {
+                tr(lang, "Каталог Windows + PE", "Windows Catalog + PE")
+            }
+            IdentityBasis::SignatureAndMetadata => {
+                tr(lang, "Подпись Authenticode + PE", "Authenticode signature + PE")
+            }
+            IdentityBasis::PeMetadataOnly => {
+                tr(lang, "Метаданные PE (без подписи)", "PE metadata (unsigned)")
+            }
+            IdentityBasis::KbNameOrPattern => {
+                tr(lang, "Офлайн-база (имя/шаблон)", "Offline KB (name/pattern)")
+            }
+            IdentityBasis::ExtensionOnly => tr(lang, "Только по расширению", "Extension only"),
+            IdentityBasis::Unknown => tr(lang, "Недостаточно данных", "Insufficient data"),
+        }
+    }
+}
+
+/// Structured audit record for external KB sources evaluated during Stage 5.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
+pub struct KbSourceAuditEntry {
+    pub name: &'static str,
+    pub license: &'static str,
+    pub bundled_in_exe: bool,
+    pub size_summary: &'static str,
+    pub decision_ru: &'static str,
+    pub decision_en: &'static str,
+}
+
+/// Documented license, size, freshness, and bundling audit of all 6 evaluated KB sources.
+#[allow(dead_code)]
+pub const KB_SOURCE_AUDIT: &[KbSourceAuditEntry] = &[
+    KbSourceAuditEntry {
+        name: "Windows Catalog + Authenticode + PE",
+        license: "OS API (Microsoft)",
+        bundled_in_exe: false,
+        size_summary: "0 B",
+        decision_ru: "Используется напрямую офлайн: проверка .cat каталогов, подписи WinVerifyTrust и метаданных установленной сборки Windows.",
+        decision_en: "Used directly offline: verifies .cat catalogs, WinVerifyTrust signatures, and PE metadata for the live Windows build.",
+    },
+    KbSourceAuditEntry {
+        name: "LOLBAS",
+        license: "GPL-3.0",
+        bundled_in_exe: false,
+        size_summary: "~1–2 MB YAML/JSON",
+        decision_ru: "Исходные файлы GPL-3.0 не копируются. Встроены собственные оригинальные описания ~30 утилит двойного назначения + ссылка в браузер.",
+        decision_en: "GPL-3.0 source files are not copied. Ships original descriptions for ~30 dual-use Windows tools plus browser link.",
+    },
+    KbSourceAuditEntry {
+        name: "Winbindex",
+        license: "GPL-3.0",
+        bundled_in_exe: false,
+        size_summary: "Multi-GB",
+        decision_ru: "Не встраивается (лицензия и размер). Локально заменён Windows Catalog, для истории сборок доступна ссылка winbindex.m417z.com.",
+        decision_en: "Not bundled (license & size). Windows Catalog covers the live OS; optional browser link opens winbindex.m417z.com.",
+    },
+    KbSourceAuditEntry {
+        name: "CIRCL Hashlookup",
+        license: "CC-BY 4.0",
+        bundled_in_exe: false,
+        size_summary: "Tens of GB",
+        decision_ru: "Дамп не встраивается. Используется только по запросу (SHA-256) с атрибуцией; совпадение само по себе НЕ гарантирует безопасность.",
+        decision_en: "Dump not bundled. On-demand SHA-256 lookup only with attribution; a match alone is NOT a guarantee of safety.",
+    },
+    KbSourceAuditEntry {
+        name: "MalwareBazaar",
+        license: "Fair Use (non-commercial; CC0 revoked)",
+        bundled_in_exe: false,
+        size_summary: "Multi-GB (rapidly aging)",
+        decision_ru: "Не встраивается. Локальное сканирование выполняет Windows Defender; ссылка bazaar.abuse.ch открывается только по клику пользователя.",
+        decision_en: "Not bundled. Local scanning uses Windows Defender; bazaar.abuse.ch opens only when clicked by the user.",
+    },
+    KbSourceAuditEntry {
+        name: "Winapp2",
+        license: "CC-BY-SA-4.0",
+        bundled_in_exe: false,
+        size_summary: "~2 MB INI",
+        decision_ru: "Сырой Winapp2.ini не встраивается (ShareAlike). Используются собственные независимые правила очистки и описания.",
+        decision_en: "Raw Winapp2.ini is not bundled (ShareAlike). Uses original independent cleanup rules and descriptions.",
+    },
+];
+
+#[derive(Debug, Clone)]
 pub struct FileKnowledge {
-    pub category_label: &'static str,
-    pub purpose: &'static str,
-    pub deletion_advice: &'static str,
+    pub category_label: String,
+    pub purpose: String,
+    pub deletion_advice: String,
+    pub deletion_safety: DeletionSafety,
     pub risk: RiskLevel,
     #[allow(dead_code)]
     pub exact_match: bool,
+    #[allow(dead_code)]
+    pub expect_system_dir: bool,
+    pub dual_use_note: Option<String>,
+    pub is_windows_binary: bool,
+    pub is_lolbas_class: bool,
+    pub source_label: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KbHashEntry {
+    pub sha256: String,
+    pub name: String,
+    #[serde(default)]
+    pub publisher: Option<String>,
+    pub category_ru: String,
+    pub category_en: String,
+    pub purpose_ru: String,
+    pub purpose_en: String,
+    pub deletion_advice_ru: String,
+    pub deletion_advice_en: String,
+    pub deletion_safety: DeletionSafety,
+    #[serde(default)]
+    pub is_known_threat: bool,
+    #[serde(default)]
+    pub is_known_legitimate: bool,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KbOverlayFileEntry {
+    pub name_lower: String,
+    pub category_ru: String,
+    pub category_en: String,
+    pub purpose_ru: String,
+    pub purpose_en: String,
+    pub deletion_advice_ru: String,
+    pub deletion_advice_en: String,
+    pub deletion_safety: DeletionSafety,
+    #[serde(default)]
+    pub expect_system_dir: bool,
+    #[serde(default)]
+    pub dual_use_ru: Option<String>,
+    #[serde(default)]
+    pub dual_use_en: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KbOverlayBundle {
+    pub schema_version: u32,
+    pub data_version: String,
+    pub source_label: String,
+    #[serde(default)]
+    pub hash_entries: Vec<KbHashEntry>,
+    #[serde(default)]
+    pub file_entries: Vec<KbOverlayFileEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KbOverlayStatus {
+    pub data_version: String,
+    pub source_label: String,
+    pub hash_count: usize,
+    pub file_count: usize,
+    pub sha256: String,
+}
+
+struct LoadedKbOverlay {
+    bundle: KbOverlayBundle,
+    sha256: String,
+}
+
+static KB_OVERLAY: OnceLock<RwLock<Option<LoadedKbOverlay>>> = OnceLock::new();
+
+fn overlay_slot() -> &'static RwLock<Option<LoadedKbOverlay>> {
+    KB_OVERLAY.get_or_init(|| RwLock::new(None))
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn constant_time_eq_ascii_lower(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
+    }
+    diff == 0
+}
+
+/// Computes lowercase SHA-256 hex digest of an in-memory byte slice using Windows `bcrypt.dll`.
+#[cfg(target_os = "windows")]
+pub fn sha256_bytes_hex(data: &[u8]) -> Result<String, String> {
+    use core::ffi::c_void;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptOpenAlgorithmProvider(
+            ph_algorithm: *mut *mut c_void,
+            psz_alg_id: *const u16,
+            psz_implementation: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+        fn BCryptCloseAlgorithmProvider(h_algorithm: *mut c_void, dw_flags: u32) -> i32;
+        fn BCryptGetProperty(
+            h_object: *mut c_void,
+            psz_property: *const u16,
+            pb_output: *mut u8,
+            cb_output: u32,
+            pcb_result: *mut u32,
+            dw_flags: u32,
+        ) -> i32;
+        fn BCryptCreateHash(
+            h_algorithm: *mut c_void,
+            ph_hash: *mut *mut c_void,
+            pb_hash_object: *mut u8,
+            cb_hash_object: u32,
+            pb_secret: *const u8,
+            cb_secret: u32,
+            dw_flags: u32,
+        ) -> i32;
+        fn BCryptHashData(
+            h_hash: *mut c_void,
+            pb_input: *const u8,
+            cb_input: u32,
+            dw_flags: u32,
+        ) -> i32;
+        fn BCryptFinishHash(
+            h_hash: *mut c_void,
+            pb_output: *mut u8,
+            cb_output: u32,
+            dw_flags: u32,
+        ) -> i32;
+        fn BCryptDestroyHash(h_hash: *mut c_void) -> i32;
+    }
+
+    struct AlgGuard(*mut c_void);
+    impl Drop for AlgGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    BCryptCloseAlgorithmProvider(self.0, 0);
+                }
+            }
+        }
+    }
+    struct HashGuard(*mut c_void);
+    impl Drop for HashGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    BCryptDestroyHash(self.0);
+                }
+            }
+        }
+    }
+
+    let alg_name: Vec<u16> = OsStr::new("SHA256").encode_wide().chain(Some(0)).collect();
+    let prop_obj: Vec<u16> = OsStr::new("ObjectLength").encode_wide().chain(Some(0)).collect();
+    let mut alg: *mut c_void = core::ptr::null_mut();
+    let st = unsafe { BCryptOpenAlgorithmProvider(&mut alg, alg_name.as_ptr(), core::ptr::null(), 0) };
+    if st != 0 || alg.is_null() {
+        return Err(format!("BCryptOpenAlgorithmProvider failed: 0x{:08X}", st as u32));
+    }
+    let _alg_guard = AlgGuard(alg);
+
+    let mut obj_len_bytes = [0u8; 4];
+    let mut cb_result = 0u32;
+    let st = unsafe {
+        BCryptGetProperty(
+            alg,
+            prop_obj.as_ptr(),
+            obj_len_bytes.as_mut_ptr(),
+            4,
+            &mut cb_result,
+            0,
+        )
+    };
+    if st != 0 {
+        return Err(format!("BCryptGetProperty failed: 0x{:08X}", st as u32));
+    }
+    let mut hash_obj = vec![0u8; (u32::from_ne_bytes(obj_len_bytes) as usize).max(64)];
+    let mut hash: *mut c_void = core::ptr::null_mut();
+    let st = unsafe {
+        BCryptCreateHash(
+            alg,
+            &mut hash,
+            hash_obj.as_mut_ptr(),
+            hash_obj.len() as u32,
+            core::ptr::null(),
+            0,
+            0,
+        )
+    };
+    if st != 0 || hash.is_null() {
+        return Err(format!("BCryptCreateHash failed: 0x{:08X}", st as u32));
+    }
+    let _hash_guard = HashGuard(hash);
+
+    for chunk in data.chunks(64 * 1024) {
+        let st = unsafe { BCryptHashData(hash, chunk.as_ptr(), chunk.len() as u32, 0) };
+        if st != 0 {
+            return Err(format!("BCryptHashData failed: 0x{:08X}", st as u32));
+        }
+    }
+    let mut digest = [0u8; 32];
+    let st = unsafe { BCryptFinishHash(hash, digest.as_mut_ptr(), 32, 0) };
+    if st != 0 {
+        return Err(format!("BCryptFinishHash failed: 0x{:08X}", st as u32));
+    }
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(hex)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sha256_bytes_hex(_data: &[u8]) -> Result<String, String> {
+    Err("SHA-256 via bcrypt.dll is Windows-only".to_string())
+}
+
+fn validate_kb_bundle(bundle: &KbOverlayBundle) -> Result<(), String> {
+    if bundle.schema_version != KB_SCHEMA_VERSION {
+        return Err(format!(
+            "Несовместимая версия схемы базы знаний: {} (ожидается {KB_SCHEMA_VERSION}).",
+            bundle.schema_version
+        ));
+    }
+    if bundle.data_version.trim().is_empty() {
+        return Err("В пакете базы знаний отсутствует номер версии data_version.".to_string());
+    }
+    if bundle.source_label.trim().is_empty() {
+        return Err("В пакете базы знаний отсутствует название источника source_label.".to_string());
+    }
+    for h in &bundle.hash_entries {
+        if !is_valid_sha256_hex(&h.sha256) {
+            return Err(format!("Некорректный SHA-256 в записи «{}».", h.name));
+        }
+    }
+    for f in &bundle.file_entries {
+        if f.name_lower.trim().is_empty() {
+            return Err("Обнаружена запись с пустым именем файла.".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Serializes and zstd-compresses a validated `KbOverlayBundle`, returning `(compressed_zst, sha256_hex)`.
+#[allow(dead_code)]
+pub fn encode_kb_bundle(bundle: &KbOverlayBundle) -> Result<(Vec<u8>, String), String> {
+    validate_kb_bundle(bundle)?;
+    let raw = serde_json::to_vec(bundle)
+        .map_err(|e| format!("Ошибка сериализации пакета базы знаний: {e}"))?;
+    if raw.len() > MAX_KB_DECOMPRESSED_BYTES {
+        return Err("Пакет базы знаний превышает допустимый размер (4 МБ).".to_string());
+    }
+    let compressed = zstd_native::compress(&raw, 3)
+        .map_err(|e| format!("Ошибка сжатия пакета базы знаний (zstd): {e}"))?;
+    if compressed.len() > MAX_KB_COMPRESSED_BYTES {
+        return Err("Сжатый пакет базы знаний превышает допустимый размер (2 МБ).".to_string());
+    }
+    let digest = sha256_bytes_hex(&compressed)?;
+    Ok((compressed, digest))
+}
+
+/// Verifies mandatory SHA-256 digest BEFORE decompression, enforces size limits, and validates schema.
+pub fn verify_and_decode_kb_bundle(
+    compressed_zst: &[u8],
+    expected_sha256_hex: &str,
+) -> Result<KbOverlayBundle, String> {
+    let expected = expected_sha256_hex.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&expected) {
+        return Err("Ожидаемый SHA-256 должен содержать ровно 64 hex-символа.".to_string());
+    }
+    if compressed_zst.is_empty() {
+        return Err("Файл пакета базы знаний пуст.".to_string());
+    }
+    if compressed_zst.len() > MAX_KB_COMPRESSED_BYTES {
+        return Err("Размер сжатого пакета превышает лимит 2 МБ.".to_string());
+    }
+    let actual = sha256_bytes_hex(compressed_zst)?;
+    if !constant_time_eq_ascii_lower(&actual, &expected) {
+        return Err("Проверка SHA-256 не пройдена — пакет повреждён или подменён.".to_string());
+    }
+    let raw = zstd_native::decompress(compressed_zst)
+        .map_err(|e| format!("Ошибка распаковки пакета базы знаний (zstd): {e}"))?;
+    if raw.len() > MAX_KB_DECOMPRESSED_BYTES {
+        return Err("Распакованный пакет превышает лимит безопасности 4 МБ.".to_string());
+    }
+    let mut bundle: KbOverlayBundle = serde_json::from_slice(&raw)
+        .map_err(|e| format!("Некорректный формат JSON в пакете базы знаний: {e}"))?;
+    for h in &mut bundle.hash_entries {
+        h.sha256 = h.sha256.trim().to_ascii_lowercase();
+    }
+    for f in &mut bundle.file_entries {
+        f.name_lower = f.name_lower.trim().to_lowercase();
+    }
+    validate_kb_bundle(&bundle)?;
+    Ok(bundle)
+}
+
+/// Loads any previously verified KB overlay from embedded NTFS ADS state on startup.
+pub fn init_kb_overlay_from_storage() {
+    let Some((bytes, sha)) = crate::storage::load_kb_overlay() else {
+        return;
+    };
+    if let Ok(bundle) = verify_and_decode_kb_bundle(&bytes, &sha) {
+        if let Ok(mut guard) = overlay_slot().write() {
+            *guard = Some(LoadedKbOverlay { bundle, sha256: sha });
+        }
+    }
+}
+
+/// Verifies a compressed KB bundle, activates it in memory, and saves it inside the `.exe` ADS stream.
+pub fn install_verified_kb_overlay(
+    compressed_zst: &[u8],
+    expected_sha256_hex: &str,
+) -> Result<(KbOverlayStatus, crate::storage::PersistStatus), String> {
+    let bundle = verify_and_decode_kb_bundle(compressed_zst, expected_sha256_hex)?;
+    let sha = expected_sha256_hex.trim().to_ascii_lowercase();
+    let persist = crate::storage::save_kb_overlay(compressed_zst, &sha)?;
+    let status = KbOverlayStatus {
+        data_version: bundle.data_version.clone(),
+        source_label: bundle.source_label.clone(),
+        hash_count: bundle.hash_entries.len(),
+        file_count: bundle.file_entries.len(),
+        sha256: sha.clone(),
+    };
+    if let Ok(mut guard) = overlay_slot().write() {
+        *guard = Some(LoadedKbOverlay {
+            bundle,
+            sha256: sha,
+        });
+    }
+    Ok((status, persist))
+}
+
+/// Clears the active overlay and reverts to the built-in offline knowledge base.
+pub fn clear_kb_overlay() -> Result<crate::storage::PersistStatus, String> {
+    let persist = crate::storage::clear_kb_overlay()?;
+    if let Ok(mut guard) = overlay_slot().write() {
+        *guard = None;
+    }
+    Ok(persist)
+}
+
+/// Returns metadata about the currently active verified KB overlay, if any.
+pub fn kb_overlay_info() -> Option<KbOverlayStatus> {
+    let guard = overlay_slot().read().ok()?;
+    let loaded = guard.as_ref()?;
+    Some(KbOverlayStatus {
+        data_version: loaded.bundle.data_version.clone(),
+        source_label: loaded.bundle.source_label.clone(),
+        hash_count: loaded.bundle.hash_entries.len(),
+        file_count: loaded.bundle.file_entries.len(),
+        sha256: loaded.sha256.clone(),
+    })
+}
+
+/// Looks up exact SHA-256 identity from the active verified KB overlay (highest priority over filenames).
+pub fn lookup_hash_knowledge(sha256_hex: &str) -> Option<KbHashEntry> {
+    let key = sha256_hex.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&key) {
+        return None;
+    }
+    let guard = overlay_slot().read().ok()?;
+    let loaded = guard.as_ref()?;
+    loaded
+        .bundle
+        .hash_entries
+        .iter()
+        .find(|e| e.sha256 == key)
+        .cloned()
 }
 
 type KbRow = (
@@ -22,6 +597,16 @@ type KbRow = (
     RiskLevel,
 );
 
+type DualUseRow = (
+    &'static str, // lowercase exe name
+    &'static str, // category RU
+    &'static str, // category EN
+    &'static str, // legitimate purpose RU
+    &'static str, // legitimate purpose EN
+    &'static str, // dual-use abuse note RU
+    &'static str, // dual-use abuse note EN
+);
+
 /// Returns the stricter of two risk levels (`Safe < Caution < Danger`).
 pub fn combine_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel {
     match (a, b) {
@@ -32,14 +617,501 @@ pub fn combine_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel {
 }
 
 fn to_knowledge(row: &KbRow, lang: Language, exact_match: bool) -> FileKnowledge {
+    let ds = DeletionSafety::from_legacy_system(row.7);
+    let name_low = row.0;
+    let expect_sys = CRITICAL_SYSTEM_BINARIES.contains(&name_low);
+    let is_win_bin = expect_sys
+        || name_low.ends_with(".dll") && is_known_windows_dll_name(name_low)
+        || matches!(name_low, "winload.efi" | "bootmgr" | "bootnxt" | "hal.dll");
     FileKnowledge {
-        category_label: tr(lang, row.1, row.2),
-        purpose: tr(lang, row.3, row.4),
-        deletion_advice: tr(lang, row.5, row.6),
-        risk: row.7,
+        category_label: tr(lang, row.1, row.2).to_string(),
+        purpose: tr(lang, row.3, row.4).to_string(),
+        deletion_advice: tr(lang, row.5, row.6).to_string(),
+        deletion_safety: ds,
+        risk: ds.to_legacy_risk(),
         exact_match,
+        expect_system_dir: expect_sys,
+        dual_use_note: None,
+        is_windows_binary: is_win_bin,
+        is_lolbas_class: false,
+        source_label: "TrixWinTweaker Offline KB",
     }
 }
+
+fn to_extension_knowledge(row: &KbRow, lang: Language) -> FileKnowledge {
+    let ds = DeletionSafety::from_legacy_soft(row.7);
+    FileKnowledge {
+        category_label: tr(lang, row.1, row.2).to_string(),
+        purpose: tr(lang, row.3, row.4).to_string(),
+        deletion_advice: tr(lang, row.5, row.6).to_string(),
+        deletion_safety: ds,
+        risk: ds.to_legacy_risk(),
+        exact_match: false,
+        expect_system_dir: false,
+        dual_use_note: None,
+        is_windows_binary: false,
+        is_lolbas_class: false,
+        source_label: "TrixWinTweaker Offline KB",
+    }
+}
+
+fn to_dual_use_knowledge(row: &DualUseRow, lang: Language) -> FileKnowledge {
+    let expect_sys = CRITICAL_SYSTEM_BINARIES.contains(&row.0);
+    let ds = if expect_sys {
+        DeletionSafety::Blocked
+    } else {
+        DeletionSafety::NotRecommended
+    };
+    FileKnowledge {
+        category_label: tr(lang, row.1, row.2).to_string(),
+        purpose: tr(lang, row.3, row.4).to_string(),
+        deletion_advice: tr(
+            lang,
+            "Штатный инструмент Windows — не удаляйте из системных каталогов. Если копия лежит в Temp/Downloads/Users, проверьте её!",
+            "Legitimate Windows utility — do not delete from system folders. Inspect any copy found in Temp/Downloads/Users!",
+        )
+        .to_string(),
+        deletion_safety: ds,
+        risk: ds.to_legacy_risk(),
+        exact_match: true,
+        expect_system_dir: expect_sys,
+        dual_use_note: Some(tr(lang, row.5, row.6).to_string()),
+        is_windows_binary: true,
+        is_lolbas_class: true,
+        source_label: "TrixWinTweaker Offline KB",
+    }
+}
+
+fn is_known_windows_dll_name(name_low: &str) -> bool {
+    matches!(
+        name_low,
+        "hal.dll"
+            | "kernel32.dll"
+            | "kernelbase.dll"
+            | "ntdll.dll"
+            | "user32.dll"
+            | "gdi32.dll"
+            | "advapi32.dll"
+            | "shell32.dll"
+            | "ole32.dll"
+            | "oleaut32.dll"
+            | "ws2_32.dll"
+            | "bcrypt.dll"
+            | "crypt32.dll"
+            | "wintrust.dll"
+            | "ucrtbase.dll"
+            | "msvcrt.dll"
+            | "combase.dll"
+            | "rpcrt4.dll"
+            | "sechost.dll"
+            | "winhttp.dll"
+            | "d3d11.dll"
+            | "d3d12.dll"
+            | "dxgi.dll"
+            | "version.dll"
+            | "shlwapi.dll"
+    )
+}
+
+/// Core Windows binaries that normally reside strictly inside system folders.
+/// Finding a file with one of these names (or `OriginalFilename`) outside system dirs suggests masquerading.
+pub const CRITICAL_SYSTEM_BINARIES: &[&str] = &[
+    "svchost.exe",
+    "lsass.exe",
+    "csrss.exe",
+    "smss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "dwm.exe",
+    "explorer.exe",
+    "ntoskrnl.exe",
+    "taskhostw.exe",
+    "conhost.exe",
+    "spoolsv.exe",
+    "ctfmon.exe",
+    "dllhost.exe",
+    "sihost.exe",
+    "runtimebroker.exe",
+    "smartscreen.exe",
+    "securityhealthservice.exe",
+    "msmpeng.exe",
+    "searchindexer.exe",
+    "audiodg.exe",
+    "fontdrvhost.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "rundll32.exe",
+    "regsvr32.exe",
+    "mshta.exe",
+    "certutil.exe",
+    "bitsadmin.exe",
+    "schtasks.exe",
+    "sc.exe",
+    "wmic.exe",
+    "msiexec.exe",
+    "ntdll.dll",
+    "kernel32.dll",
+    "kernelbase.dll",
+    "user32.dll",
+    "advapi32.dll",
+    "shell32.dll",
+    "ws2_32.dll",
+    "crypt32.dll",
+    "wintrust.dll",
+];
+
+/// Returns `true` when the path points inside a legitimate Windows OS or Defender system folder.
+pub fn is_windows_system_directory(full_path: &str) -> bool {
+    let norm = full_path.replace('/', "\\").to_lowercase();
+    let rest = if norm.len() >= 3 && norm.as_bytes()[1] == b':' && norm.as_bytes()[2] == b'\\' {
+        &norm[2..]
+    } else {
+        norm.as_str()
+    };
+    const SYS_PREFIXES: &[&str] = &[
+        r"\windows\system32\",
+        r"\windows\syswow64\",
+        r"\windows\winsxs\",
+        r"\windows\servicing\",
+        r"\windows\systemapps\",
+        r"\windows\immersivecontrolpanel\",
+        r"\windows\microsoft.net\",
+        r"\windows\sysarm32\",
+        r"\windows\systemresources\",
+        r"\programdata\microsoft\windows defender\platform\",
+        r"\program files\windows defender\",
+    ];
+    if SYS_PREFIXES.iter().any(|p| rest.starts_with(p)) {
+        return true;
+    }
+    // Direct child of C:\Windows\ (e.g. explorer.exe, regedit.exe, notepad.exe)
+    if let Some(after_win) = rest.strip_prefix(r"\windows\") {
+        if !after_win.is_empty() && !after_win.contains('\\') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects suspicious placement of critical Windows binaries or mismatched PE `OriginalFilename`.
+pub fn detect_path_masquerading(
+    name_lower: &str,
+    full_path: &str,
+    original_filename: Option<&str>,
+    lang: Language,
+) -> Option<String> {
+    if is_windows_system_directory(full_path) {
+        return None;
+    }
+    let norm = full_path.replace('/', "\\").to_lowercase();
+    // Skip archival/backup/trash folders so old Windows backups aren't falsely flagged
+    if norm.contains(r"\windows.old\") || norm.contains(r"\$recycle.bin\") {
+        return None;
+    }
+    if CRITICAL_SYSTEM_BINARIES.contains(&name_lower) {
+        return Some(
+            match lang {
+                Language::Ru => format!(
+                    "Возможная маскировка: системный файл «{name_lower}» находится вне системных папок Windows!"
+                ),
+                Language::En => format!(
+                    "Possible masquerading: system binary “{name_lower}” is located outside Windows system directories!"
+                ),
+            },
+        );
+    }
+    if let Some(orig_raw) = original_filename {
+        let orig = orig_raw.trim().to_lowercase();
+        if !orig.is_empty() && CRITICAL_SYSTEM_BINARIES.contains(&orig.as_str()) {
+            return Some(
+                match lang {
+                    Language::Ru => format!(
+                        "Несовпадение PE OriginalFilename («{orig}») с расположением файла вне системных каталогов Windows — возможная подделка/копия системного бинарника!"
+                    ),
+                    Language::En => format!(
+                        "PE OriginalFilename (“{orig}”) belongs to a critical Windows binary outside system folders — possible spoof or unauthorized copy!"
+                    ),
+                },
+            );
+        }
+    }
+    None
+}
+
+/// Original RU/EN metadata for ~30 built-in dual-use Windows utilities (inspired by security knowledge, zero GPLv3 data copied).
+const DUAL_USE_BINARIES: &[DualUseRow] = &[
+    (
+        "certutil.exe",
+        "Утилита Windows (двойного назначения)",
+        "Windows Utility (Dual-Use)",
+        "Штатная утилита управления сертификатами и службами криптографии Windows.",
+        "Built-in Windows utility for managing certificates and cryptography services.",
+        "Двойного назначения: легитимно обслуживает сертификаты, но злоумышленники иногда злоупотребляют ею для загрузки файлов или декодирования Base64.",
+        "Dual-use tool: legitimate for certificate tasks, sometimes abused to download payloads or decode Base64.",
+    ),
+    (
+        "mshta.exe",
+        "Утилита Windows (двойного назначения)",
+        "Windows Utility (Dual-Use)",
+        "Исполняет HTML-приложения (.hta) в Windows.",
+        "Microsoft HTML Application host for running .hta apps.",
+        "Двойного назначения: запускает старые HTA-скрипты, но часто используется в атаках для скрытого выполнения VBScript/JScript.",
+        "Dual-use tool: executes legacy HTA apps, frequently abused for script execution in malware delivery.",
+    ),
+    (
+        "rundll32.exe",
+        "Утилита Windows (двойного назначения)",
+        "Windows Utility (Dual-Use)",
+        "Запускает функции из библиотек DLL как отдельные команды Windows.",
+        "Executes exported functions from DLL files as standalone Windows commands.",
+        "Двойного назначения: необходима самой Windows, но иногда применяется для незаметного запуска вредоносных DLL.",
+        "Dual-use tool: required by Windows, occasionally abused to load untrusted DLL payloads.",
+    ),
+    (
+        "regsvr32.exe",
+        "Утилита Windows (двойного назначения)",
+        "Windows Utility (Dual-Use)",
+        "Регистрирует и отменяет регистрацию COM-компонентов (DLL/OCX) в реестре.",
+        "Registers and unregisters COM/ActiveX DLL and OCX components.",
+        "Двойного назначения: нужна установщикам ПО, но может использоваться для обхода ограничений запуска скриптов.",
+        "Dual-use tool: legitimate COM registration utility, sometimes abused for scriptlet proxy execution.",
+    ),
+    (
+        "powershell.exe",
+        "Оболочка Windows (двойного назначения)",
+        "Windows Shell (Dual-Use)",
+        "Командная оболочка и язык автоматизации Windows PowerShell 5.1.",
+        "Windows PowerShell 5.1 automation shell and scripting engine.",
+        "Двойного назначения: критически важна для администрирования, но широко применяется вредоносными скриптами без сохранения на диск.",
+        "Dual-use shell: essential for administration, widely leveraged by fileless malicious scripts.",
+    ),
+    (
+        "pwsh.exe",
+        "Оболочка PowerShell 7 (двойного назначения)",
+        "PowerShell 7 Shell (Dual-Use)",
+        "Современная кроссплатформенная версия оболочки PowerShell 7.",
+        "Modern cross-platform PowerShell 7 shell and scripting host.",
+        "Двойного назначения: легитимный инструмент разработчиков и админов; запускать незнакомые скрипты опасно.",
+        "Dual-use shell: legitimate admin/dev tool; inspect unfamiliar scripts before execution.",
+    ),
+    (
+        "cmd.exe",
+        "Командная строка Windows (двойного назначения)",
+        "Windows Command Prompt (Dual-Use)",
+        "Классический интерпретатор команд и сценариев .bat / .cmd.",
+        "Classic Windows command-line interpreter for commands and .bat/.cmd scripts.",
+        "Двойного назначения: базовый компонент ОС; подозрителен, если копия обнаружена вне System32/SysWOW64.",
+        "Dual-use OS component; treat any copy outside System32/SysWOW64 as suspicious.",
+    ),
+    (
+        "wmic.exe",
+        "Утилита WMI (двойного назначения)",
+        "WMI CLI (Dual-Use)",
+        "Консольный интерфейс к инструментарию управления Windows (WMI).",
+        "Command-line interface for Windows Management Instrumentation (WMI).",
+        "Двойного назначения: устаревает в Windows 11; иногда применяется для разведки системы и удалённого запуска процессов.",
+        "Dual-use utility: deprecated in newer Windows 11 builds; sometimes abused for recon or process execution.",
+    ),
+    (
+        "bitsadmin.exe",
+        "Утилита BITS (двойного назначения)",
+        "BITS CLI (Dual-Use)",
+        "Управляет фоновой службой интеллектуальной передачи файлов (BITS).",
+        "Manages Background Intelligent Transfer Service (BITS) jobs.",
+        "Двойного назначения: обслуживает обновления, но может использоваться для скрытой фоновой загрузки файлов.",
+        "Dual-use tool: built for updates, sometimes abused for stealthy background downloads.",
+    ),
+    (
+        "msiexec.exe",
+        "Установщик Windows (двойного назначения)",
+        "Windows Installer (Dual-Use)",
+        "Официальная служба и утилита установки/удаления пакетов .msi и .msp.",
+        "Official Windows Installer engine for .msi and .msp packages.",
+        "Двойного назначения: штатный установщик, однако вредоносы иногда запускают удалённые MSI-пакеты в тихом режиме.",
+        "Dual-use engine: legitimate installer, occasionally abused to silently launch untrusted MSI packages.",
+    ),
+    (
+        "cscript.exe",
+        "Сервер сценариев Windows (двойного назначения)",
+        "Windows Script Host CLI (Dual-Use)",
+        "Консольный запуск скриптов VBScript и JScript (.vbs, .js).",
+        "Console host for running VBScript and JScript files.",
+        "Двойного назначения: легитимен для админ-скриптов, но часто запускает вредоносные вложения .vbs/.js.",
+        "Dual-use host: legitimate for admin scripts, commonly abused to run malicious .vbs/.js files.",
+    ),
+    (
+        "wscript.exe",
+        "Сервер сценариев Windows (двойного назначения)",
+        "Windows Script Host GUI (Dual-Use)",
+        "Графический запуск скриптов VBScript и JScript (.vbs, .js, .wsf).",
+        "GUI host for executing VBScript, JScript, and WSF scripts.",
+        "Двойного назначения: может скрыто запускать скрипты без консольного окна.",
+        "Dual-use host: capable of executing scripts silently without a visible console window.",
+    ),
+    (
+        "schtasks.exe",
+        "Планировщик заданий (двойного назначения)",
+        "Task Scheduler CLI (Dual-Use)",
+        "Создание, изменение и удаление задач в Планировщике Windows.",
+        "Creates, edits, and removes Windows Task Scheduler jobs.",
+        "Двойного назначения: удобно для автоматизации, но часто используется для закрепления в автозагрузке.",
+        "Dual-use tool: legitimate automation utility, frequently used for malware persistence.",
+    ),
+    (
+        "sc.exe",
+        "Диспетчер служб Windows (двойного назначения)",
+        "Service Control CLI (Dual-Use)",
+        "Управление системными службами и драйверами через консоль.",
+        "Command-line tool to query and control Windows services and drivers.",
+        "Двойного назначения: админская утилита; злоумышленники применяют для создания служб или отключения защиты.",
+        "Dual-use admin tool; can be abused to register malicious services or stop security tools.",
+    ),
+    (
+        "reg.exe",
+        "Консоль реестра Windows (двойного назначения)",
+        "Registry CLI (Dual-Use)",
+        "Чтение, экспорт, импорт и изменение параметров реестра Windows.",
+        "Reads, exports, imports, and modifies Windows Registry keys.",
+        "Двойного назначения: штатный инструмент, но позволяет менять автозагрузку и политики безопасности.",
+        "Dual-use utility: can alter autorun entries and Windows security policies.",
+    ),
+    (
+        "regasm.exe",
+        "Регистрация сборок .NET (двойного назначения)",
+        ".NET Assembly Reg (Dual-Use)",
+        "Регистрирует сборки .NET Framework для работы через COM.",
+        "Registers .NET Framework assemblies for COM interoperability.",
+        "Двойного назначения: утилита SDK/.NET, иногда используется для обхода белых списков приложений.",
+        "Dual-use .NET tool; sometimes abused to proxy untrusted code past application allowlists.",
+    ),
+    (
+        "installutil.exe",
+        "Установщик .NET (двойного назначения)",
+        ".NET Installer Tool (Dual-Use)",
+        "Выполняет действия установки/удаления внутри сборок .NET.",
+        "Executes installer actions inside .NET Framework assemblies.",
+        "Двойного назначения: может запускать встроенный код при проверке этапа Uninstall.",
+        "Dual-use .NET utility; can execute embedded assembly code via install/uninstall hooks.",
+    ),
+    (
+        "msbuild.exe",
+        "Сборщик проектов MSBuild (двойного назначения)",
+        "MSBuild Engine (Dual-Use)",
+        "Официальная система сборки проектов C#/C++/.NET.",
+        "Official Microsoft build platform for C#, C++, and .NET projects.",
+        "Двойного назначения: необходим разработчикам, но способен компилировать и запускать встроенные задачи из XML-проектов.",
+        "Dual-use dev tool; capable of compiling and executing inline tasks from XML project files.",
+    ),
+    (
+        "cmstp.exe",
+        "Установщик профилей подключений (двойного назначения)",
+        "Connection Manager Installer (Dual-Use)",
+        "Устанавливает профили сетевых подключений из файлов .inf.",
+        "Installs network Connection Manager service profiles from .inf files.",
+        "Двойного назначения: редко нужна обычным пользователям, иногда используется для обхода UAC/контроля приложений.",
+        "Dual-use utility: rarely needed by home users; sometimes abused for allowlist or UAC bypass.",
+    ),
+    (
+        "forfiles.exe",
+        "Пакетная обработка файлов (двойного назначения)",
+        "Batch File Iterator (Dual-Use)",
+        "Выполняет заданную команду для группы файлов по маске/дате.",
+        "Runs a command on each file matching a mask or age filter.",
+        "Двойного назначения: удобна для резервных копий и чистки; может служить прокси-запуском команд.",
+        "Dual-use CLI: handy for batch cleanup; can act as an indirect command launcher.",
+    ),
+    (
+        "hh.exe",
+        "Просмотр справки HTML (двойного назначения)",
+        "HTML Help Viewer (Dual-Use)",
+        "Открывает классические файлы локальной справки .chm.",
+        "Opens compiled Windows HTML Help (.chm) documentation files.",
+        "Двойного назначения: безопасна для штатной справки, но не стоит открывать ненадёжные .chm из сети.",
+        "Dual-use viewer: safe for official docs, avoid opening untrusted .chm files from the web.",
+    ),
+    (
+        "odbcconf.exe",
+        "Конфигуратор ODBC (двойного назначения)",
+        "ODBC Configurator (Dual-Use)",
+        "Настраивает драйверы и источники данных ODBC.",
+        "Configures ODBC drivers and data source names.",
+        "Двойного назначения: может регистрировать сторонние DLL через ответные файлы.",
+        "Dual-use utility: capable of loading arbitrary DLLs via response-file actions.",
+    ),
+    (
+        "pcalua.exe",
+        "Помощник совместимости программ (двойного назначения)",
+        "Program Compatibility Assistant (Dual-Use)",
+        "Перезапускает старые программы в режиме совместимости Windows.",
+        "Launches legacy applications under Windows compatibility shims.",
+        "Двойного назначения: системная утилита, иногда используемая для косвенного запуска исполняемых файлов.",
+        "Dual-use OS tool: occasionally abused for indirect program execution.",
+    ),
+    (
+        "presentationhost.exe",
+        "Хост приложений XBAP (двойного назначения)",
+        "WPF Browser App Host (Dual-Use)",
+        "Запускает устаревшие браузерные WPF-приложения (.xbap).",
+        "Hosts legacy WPF XAML Browser Applications (.xbap).",
+        "Двойного назначения: редко используется сегодня, может быть точкой запуска недоверенных пакетов.",
+        "Dual-use legacy host: rarely needed today; avoid untrusted .xbap packages.",
+    ),
+    (
+        "wuauclt.exe",
+        "Клиент Центра обновлений (двойного назначения)",
+        "Windows Update Client (Dual-Use)",
+        "Служебный компонент службы Windows Update.",
+        "Legacy client component for Windows Update.",
+        "Двойного назначения: проверяйте расположение — должен находиться только в System32/WinSxS.",
+        "Dual-use system binary: must reside exclusively in System32/WinSxS.",
+    ),
+    (
+        "curl.exe",
+        "Сетевая утилита cURL (двойного назначения)",
+        "cURL CLI (Dual-Use)",
+        "Встроенная в Windows 10/11 утилита передачи данных по HTTP/HTTPS/FTP.",
+        "Built-in Windows 10/11 command-line HTTP/HTTPS/FTP transfer tool.",
+        "Двойного назначения: безопасна сама по себе, но часто применяется в скриптах для скачивания файлов.",
+        "Dual-use tool: legitimate network client frequently used in scripts to fetch remote payloads.",
+    ),
+    (
+        "tar.exe",
+        "Архиватор tar (двойного назначения)",
+        "bsdtar Archive CLI (Dual-Use)",
+        "Встроенная утилита Windows для распаковки .tar/.gz/.zip архивов.",
+        "Built-in Windows utility for handling .tar, .gz, and .zip archives.",
+        "Двойного назначения: стандартный архиватор; может использоваться скриптами для упаковки/выгрузки данных.",
+        "Dual-use archiver: legitimate utility occasionally leveraged in automated staging.",
+    ),
+    (
+        "robocopy.exe",
+        "Копирование файлов Robocopy (двойного назначения)",
+        "Robocopy CLI (Dual-Use)",
+        "Надёжная утилита зеркалирования и копирования больших каталогов.",
+        "Robust Windows utility for mirroring and copying large directory trees.",
+        "Двойного назначения: популярна для бэкапов; в неверных руках быстро копирует данные или стирает каталог с /MIR.",
+        "Dual-use tool: great for backups; misuse of /MIR can wipe directories or exfiltrate bulk files.",
+    ),
+    (
+        "netsh.exe",
+        "Настройка сети Windows (двойного назначения)",
+        "Network Shell CLI (Dual-Use)",
+        "Управление сетевыми адаптерами, брандмауэром, прокси и Wi-Fi.",
+        "Configures network adapters, firewall rules, proxies, and Wi-Fi profiles.",
+        "Двойного назначения: штатная утилита админа; позволяет открывать порты и менять правила брандмауэра.",
+        "Dual-use utility: can modify Windows Firewall rules, port forwarding, and proxy settings.",
+    ),
+    (
+        "vssadmin.exe",
+        "Управление теневыми копиями (двойного назначения)",
+        "VSS Admin CLI (Dual-Use)",
+        "Управляет теневыми копиями томов и точками восстановления Windows.",
+        "Administers Volume Shadow Copy Service (VSS) snapshots and restore points.",
+        "Двойного назначения: важный инструмент восстановления; программы-вымогатели часто пытаются удалить через него теневые копии.",
+        "Dual-use admin tool: ransomware commonly invokes it to delete Windows shadow backups.",
+    ),
+];
 
 const EXACT_FILES: &[KbRow] = &[
     (
@@ -502,6 +1574,90 @@ const EXACT_FILES: &[KbRow] = &[
         "Safe to delete; recreated automatically if needed.",
         RiskLevel::Safe,
     ),
+    // Core Windows system DLLs
+    ("kernel32.dll", "Системная DLL Windows", "Core Windows DLL", "Базовая библиотека Win32 API: память, потоки, файлы и процессы.", "Core Win32 API library handling memory, threads, files, and processes.", "Критическая библиотека Windows — удаление невозможно/разрушит систему.", "Critical Windows library — do not delete.", RiskLevel::Danger),
+    ("kernelbase.dll", "Системная DLL Windows", "Core Windows DLL", "Базовый уровень реализации API ядра Windows для Kernel32 и Advapi32.", "Low-level base API implementation backing Kernel32 and Advapi32.", "Критическая библиотека Windows.", "Critical Windows system library.", RiskLevel::Danger),
+    ("ntdll.dll", "Системная DLL Windows", "Core Windows DLL", "Слой взаимодействия пользовательских программ с ядром Windows NT.", "Native NT API bridge between user-mode apps and the Windows kernel.", "Критическая библиотека Windows.", "Critical Windows system library.", RiskLevel::Danger),
+    ("user32.dll", "Системная DLL Windows", "Core Windows DLL", "Отвечает за окна, меню, курсор, клавиатуру и сообщения интерфейса Windows.", "Manages Windows UI windows, menus, input, and message loops.", "Критическая библиотека Windows.", "Critical Windows system library.", RiskLevel::Danger),
+    ("gdi32.dll", "Системная DLL Windows", "Core Windows DLL", "Графическая подсистема Windows GDI для отрисовки шрифтов и базовой графики.", "Graphics Device Interface (GDI) library for fonts and 2D drawing.", "Критическая библиотека Windows.", "Critical Windows system library.", RiskLevel::Danger),
+    ("advapi32.dll", "Системная DLL Windows", "Core Windows DLL", "Доступ к реестру, службам, безопасности и учётным записям Windows.", "Provides Registry, Service Control Manager, and security APIs.", "Критическая библиотека Windows.", "Critical Windows system library.", RiskLevel::Danger),
+    ("shell32.dll", "Системная DLL Windows", "Core Windows DLL", "Библиотека оболочки Windows: Проводник, ярлыки, Корзина и диалоги.", "Windows Shell library covering Explorer, shortcuts, Recycle Bin, and dialogs.", "Критическая библиотека Windows.", "Critical Windows system library.", RiskLevel::Danger),
+    ("ole32.dll", "Системная DLL Windows", "Core Windows DLL", "Поддержка COM/OLE объектов, буфера обмена и перетаскивания.", "COM/OLE runtime library backing clipboard and drag-and-drop.", "Критическая библиотека Windows.", "Critical Windows system library.", RiskLevel::Danger),
+    ("oleaut32.dll", "Системная DLL Windows", "Core Windows DLL", "Библиотека автоматизации COM (OLE Automation) для скриптов и программ.", "COM Automation library used by scripts and desktop apps.", "Критическая библиотека Windows.", "Critical Windows system library.", RiskLevel::Danger),
+    ("ws2_32.dll", "Системная DLL Windows", "Core Windows DLL", "Сетевая библиотека Winsock 2 для TCP/UDP соединений.", "Windows Sockets 2 networking library for TCP/UDP traffic.", "Критическая библиотека Windows.", "Critical Windows system library.", RiskLevel::Danger),
+    ("bcrypt.dll", "Системная DLL Windows", "Core Windows DLL", "Криптографические примитивы Windows (CNG): хэши, шифрование и ключи.", "Windows Cryptography API: Next Generation (CNG) library.", "Критическая библиотека Windows.", "Critical Windows system library.", RiskLevel::Danger),
+    ("crypt32.dll", "Системная DLL Windows", "Core Windows DLL", "Работа с цифровыми сертификатами, хранилищами доверия и DPAPI.", "Certificate stores, CryptoAPI, and DPAPI encryption services.", "Критическая библиотека Windows.", "Critical Windows system library.", RiskLevel::Danger),
+    ("wintrust.dll", "Системная DLL Windows", "Core Windows DLL", "Проверка подлинности цифровых подписей Authenticode и каталогов .cat.", "Authenticode signature and Windows catalog verification library.", "Критическая библиотека Windows.", "Critical Windows system library.", RiskLevel::Danger),
+    ("ucrtbase.dll", "Системный рантайм C", "Universal C Runtime", "Универсальная стандартная библиотека C, используемая большинством программ.", "Microsoft Universal C Runtime library used by modern Windows apps.", "Критическая библиотека ОС.", "Critical OS runtime library.", RiskLevel::Danger),
+    ("msvcrt.dll", "Системный рантайм C", "Windows C Runtime", "Системная библиотека времени выполнения Microsoft C для старых и штатных программ.", "Legacy/inbox Microsoft C Runtime shared library.", "Критическая библиотека ОС.", "Critical OS runtime library.", RiskLevel::Danger),
+    ("combase.dll", "Системная DLL Windows", "Core Windows DLL", "Ядро инфраструктуры COM и WinRT в современных версиях Windows.", "Core COM and Windows Runtime (WinRT) infrastructure DLL.", "Критическая библиотека ОС.", "Critical OS runtime library.", RiskLevel::Danger),
+    ("rpcrt4.dll", "Системная DLL Windows", "Core Windows DLL", "Поддержка удалённого вызова процедур (RPC) между службами Windows.", "Remote Procedure Call runtime powering Windows inter-service comms.", "Критическая библиотека ОС.", "Critical OS runtime library.", RiskLevel::Danger),
+    ("sechost.dll", "Системная DLL Windows", "Core Windows DLL", "Библиотека хоста подсистем безопасности, SCM и журналов событий.", "Security host DLL backing service control and audit APIs.", "Критическая библиотека ОС.", "Critical OS runtime library.", RiskLevel::Danger),
+    ("winhttp.dll", "Системная DLL Windows", "Core Windows DLL", "Клиент HTTP/HTTPS Windows для служб и обновлений программ.", "Windows HTTP Services client used by services and updaters.", "Критическая библиотека ОС.", "Critical OS runtime library.", RiskLevel::Danger),
+    ("d3d11.dll", "DirectX Graphics", "DirectX Graphics", "Системная библиотека 3D-графики Direct3D 11.", "Microsoft Direct3D 11 graphics runtime library.", "Критическая библиотека графики Windows.", "Critical Windows graphics runtime.", RiskLevel::Danger),
+    ("d3d12.dll", "DirectX Graphics", "DirectX Graphics", "Системная библиотека низкоуровневой 3D-графики Direct3D 12.", "Microsoft Direct3D 12 low-level graphics runtime.", "Критическая библиотека графики Windows.", "Critical Windows graphics runtime.", RiskLevel::Danger),
+    ("dxgi.dll", "DirectX Graphics", "DirectX Graphics", "Инфраструктура графических адаптеров DirectX (вывод кадров, мониторы).", "DirectX Graphics Infrastructure managing swap chains and adapters.", "Критическая библиотека графики Windows.", "Critical Windows graphics runtime.", RiskLevel::Danger),
+    ("version.dll", "Системная DLL Windows", "Core Windows DLL", "Чтение информации о версиях и издателях PE-файлов.", "Reads version resources from Windows PE executables and DLLs.", "Критическая библиотека ОС.", "Critical OS runtime library.", RiskLevel::Danger),
+    ("shlwapi.dll", "Системная DLL Windows", "Core Windows DLL", "Вспомогательные функции путей, URL и строк оболочки Windows.", "Shell Lightweight Utility API for paths, URLs, and strings.", "Критическая библиотека ОС.", "Critical OS runtime library.", RiskLevel::Danger),
+    // Visual C++ Redistributable runtimes
+    ("vcruntime140.dll", "Visual C++ Runtime", "Visual C++ Runtime", "Библиотека Microsoft Visual C++ 2015–2022 для запуска игр и программ.", "Microsoft Visual C++ 2015–2022 core runtime library.", "Не удаляйте — перестанут запускаться программы и игры.", "Do not delete — breaks dependent apps and games.", RiskLevel::Caution),
+    ("vcruntime140_1.dll", "Visual C++ Runtime", "Visual C++ Runtime", "Расширение обработки исключений Visual C++ 2019/2022 (x64).", "Visual C++ 2019/2022 x64 exception-handling runtime component.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("msvcp140.dll", "Visual C++ Runtime", "Visual C++ Runtime", "Стандартная библиотека C++ из пакета Microsoft Visual C++ 2015–2022.", "Microsoft Visual C++ 2015–2022 standard C++ library.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("msvcp140_1.dll", "Visual C++ Runtime", "Visual C++ Runtime", "Дополнительный модуль C++ Runtime (2015–2022).", "Additional Visual C++ 2015–2022 runtime module.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("concrt140.dll", "Visual C++ Runtime", "Visual C++ Runtime", "Среда многопоточного выполнения Microsoft Concurrency Runtime.", "Microsoft C++ Concurrency Runtime DLL.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("mfc140u.dll", "Visual C++ Runtime", "Visual C++ Runtime", "Библиотека интерфейса Microsoft Foundation Classes (Unicode).", "Microsoft Foundation Classes (Unicode) UI library.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("vcomp140.dll", "Visual C++ Runtime", "Visual C++ Runtime", "Поддержка параллельных вычислений OpenMP для C++ программ.", "Visual C++ OpenMP parallel runtime DLL.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("msvcr120.dll", "Visual C++ Runtime", "Visual C++ Runtime", "Библиотека C из пакета Visual C++ 2013 (старые игры/ПО).", "Visual C++ 2013 C runtime library required by older apps/games.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("msvcp120.dll", "Visual C++ Runtime", "Visual C++ Runtime", "Стандартная библиотека C++ из пакета Visual C++ 2013.", "Visual C++ 2013 C++ standard library.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("msvcr100.dll", "Visual C++ Runtime", "Visual C++ Runtime", "Библиотека C из пакета Visual C++ 2010.", "Visual C++ 2010 C runtime library.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("msvcp100.dll", "Visual C++ Runtime", "Visual C++ Runtime", "Стандартная библиотека C++ из пакета Visual C++ 2010.", "Visual C++ 2010 C++ standard library.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    // Graphics / GPU / AI runtimes
+    ("d3dcompiler_47.dll", "DirectX Shader Compiler", "DirectX Shader Compiler", "Компилятор HLSL-шейдеров Direct3D для игр, браузеров и Electron.", "Direct3D HLSL shader compiler used by games, browsers, and UI engines.", "Не удаляйте из папок Windows и программ.", "Leave intact inside Windows and app folders.", RiskLevel::Caution),
+    ("xinput1_3.dll", "DirectX Input", "DirectX Input", "Поддержка геймпадов Xbox в старых DirectX 9 играх.", "Legacy Xbox controller input library for DirectX games.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("xinput1_4.dll", "DirectX Input", "DirectX Input", "Современная системная библиотека поддержки геймпадов Xbox.", "Inbox Windows XInput library for Xbox controllers.", "Не удаляйте из системных каталогов.", "Do not delete from system directories.", RiskLevel::Danger),
+    ("vulkan-1.dll", "Графика Vulkan", "Vulkan Loader", "Загрузчик графического API Vulkan для игр, эмуляторов и 3D-ПО.", "Vulkan API loader used by modern games, emulators, and 3D software.", "Не удаляйте — обновляется с драйвером видеокарты.", "Leave intact — managed by GPU driver installer.", RiskLevel::Caution),
+    ("opencl.dll", "Вычисления OpenCL", "OpenCL ICD Loader", "Загрузчик OpenCL для ускорения задач на GPU и CPU.", "OpenCL Installable Client Driver loader for GPU compute.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("nvngx_dlss.dll", "NVIDIA DLSS", "NVIDIA DLSS", "Модель апскейлинга изображений NVIDIA DLSS для поддерживаемых игр.", "NVIDIA DLSS AI upscaling library bundled with games.", "Не удаляйте из папки игры (сломает DLSS или проверку файлов).", "Do not remove from game folders.", RiskLevel::Caution),
+    ("nvngx_dlssg.dll", "NVIDIA DLSS-G", "NVIDIA Frame Generation", "Модуль генерации кадров NVIDIA DLSS 3 Frame Generation.", "NVIDIA DLSS Frame Generation library.", "Не удаляйте из папки игры.", "Do not remove from game folders.", RiskLevel::Caution),
+    ("nvcuda.dll", "NVIDIA CUDA", "NVIDIA CUDA Driver", "Основной драйвер вычислений CUDA для нейросетей и рендера.", "NVIDIA CUDA driver API library for AI and rendering.", "Управляется драйвером NVIDIA — не удаляйте.", "Managed by NVIDIA display driver — do not delete.", RiskLevel::Caution),
+    ("nvapi64.dll", "NVIDIA API", "NVIDIA Driver API", "Интерфейс программного доступа к параметрам драйвера NVIDIA.", "NVIDIA GPU control and telemetry API library.", "Управляется драйвером NVIDIA.", "Managed by NVIDIA GPU driver.", RiskLevel::Caution),
+    ("amd_ags_x64.dll", "AMD GPU Services", "AMD GPU Services", "Вспомогательная библиотека игр для оптимизации под видеокарты AMD.", "AMD GPU Services library bundled with PC games.", "Не удаляйте из папки игры.", "Keep inside game folder.", RiskLevel::Caution),
+    ("atiadlxx.dll", "AMD Display Library", "AMD Display Library", "Библиотека управления параметрами и датчиками драйвера AMD.", "AMD Display Library for GPU telemetry and driver control.", "Управляется драйвером AMD.", "Managed by AMD driver.", RiskLevel::Caution),
+    ("libxess.dll", "Intel XeSS", "Intel XeSS Upscaler", "Библиотека ИИ-апскейлинга Intel XeSS для игр.", "Intel XeSS AI upscaling runtime library.", "Не удаляйте из папки игры.", "Keep inside game folder.", RiskLevel::Caution),
+    ("onnxruntime.dll", "AI / ONNX Runtime", "ONNX Runtime", "Движок выполнения нейросетевых моделей ONNX в приложениях и Windows.", "Microsoft ONNX Runtime inference engine for AI models.", "Не удаляйте из папок активных программ.", "Do not remove from active app folders.", RiskLevel::Caution),
+    // Electron / Chromium / Frameworks
+    ("libcef.dll", "Chromium Embedded", "CEF Browser Engine", "Встроенный движок браузера Chromium (Discord, Steam, лаунчеры, редакторы).", "Chromium Embedded Framework rendering engine used inside desktop apps.", "Не удаляйте — приложение перестанет открывать интерфейс.", "Do not delete — breaks the host app UI.", RiskLevel::Caution),
+    ("chrome_elf.dll", "Chromium ELF", "Chromium Loader Helper", "Служебный загрузчик и перехватчик сбоев для Chromium/Electron.", "Early-loading helper and crash hook for Chromium/Electron apps.", "Не удаляйте отдельно от браузера или программы.", "Do not remove separately from its app.", RiskLevel::Caution),
+    ("ffmpeg.dll", "Мультимедиа FFmpeg", "FFmpeg Media Engine", "Декодирование аудио и видео в Chromium, Electron, Discord и играх.", "FFmpeg audio/video codec library bundled with Electron/desktop apps.", "Не удаляйте из папок программ.", "Do not delete inside app directories.", RiskLevel::Caution),
+    ("libegl.dll", "Графика ANGLE EGL", "ANGLE EGL Library", "Транслятор OpenGL ES → DirectX для Electron, браузеров и Qt.", "ANGLE EGL graphics layer used by Chromium, Electron, and Qt apps.", "Не удаляйте из папок программ.", "Do not delete inside app directories.", RiskLevel::Caution),
+    ("libglesv2.dll", "Графика ANGLE GLES", "ANGLE GLESv2 Library", "Графический бэкенд OpenGL ES 2/3 (ANGLE) для UI и веб-движков.", "ANGLE OpenGL ES 2/3 graphics library for Chromium/Qt UI.", "Не удаляйте из папок программ.", "Do not delete inside app directories.", RiskLevel::Caution),
+    ("vk_swiftshader.dll", "SwiftShader CPU Vulkan", "SwiftShader Renderer", "Программный рендерер Vulkan на процессоре (резервный режим Chromium).", "Software CPU Vulkan fallback renderer bundled with Chromium apps.", "Не удаляйте отдельно от программы.", "Do not remove separately from its app.", RiskLevel::Caution),
+    ("webview2loader.dll", "Edge WebView2", "WebView2 Loader", "Загрузчик встроенного браузерного компонента Microsoft Edge WebView2.", "Loader DLL for embedded Microsoft Edge WebView2 UI controls.", "Не удаляйте из папок программ.", "Do not delete inside app directories.", RiskLevel::Caution),
+    ("coreclr.dll", ".NET Runtime", ".NET CoreCLR", "Главный исполняемый движок приложений на .NET 5/6/7/8/9.", "Core Common Language Runtime engine for modern .NET apps.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("hostfxr.dll", ".NET Host", ".NET Host Resolver", "Находит установленную версию рантайма .NET перед запуском приложения.", ".NET host resolver locating the required runtime version.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("clr.dll", ".NET Framework", ".NET Framework CLR", "Среда выполнения классических приложений .NET Framework 4.x.", "Classic .NET Framework 4.x Common Language Runtime.", "Системный компонент Windows — не удаляйте.", "Windows system component — do not delete.", RiskLevel::Danger),
+    ("jvm.dll", "Java Runtime", "Java Virtual Machine", "Виртуальная машина Java для запуска программ и игр (например, Minecraft).", "Java Virtual Machine runtime library.", "Не удаляйте из папки активного приложения/JDK.", "Keep inside active app/JDK directories.", RiskLevel::Caution),
+    ("qt5core.dll", "Qt 5 Framework", "Qt 5 Core Library", "Базовая библиотека популярного UI-фреймворка Qt 5.", "Core runtime library of the Qt 5 GUI framework.", "Не удаляйте из папок программ.", "Do not delete inside app directories.", RiskLevel::Caution),
+    ("qt6core.dll", "Qt 6 Framework", "Qt 6 Core Library", "Базовая библиотека современного UI-фреймворка Qt 6.", "Core runtime library of the Qt 6 GUI framework.", "Не удаляйте из папок программ.", "Do not delete inside app directories.", RiskLevel::Caution),
+    ("sqlite3.dll", "База данных SQLite", "SQLite Engine", "Встроенная библиотека работы с локальными базами данных SQLite.", "Embedded SQLite database engine library.", "Не удаляйте из папок программ.", "Do not delete inside app directories.", RiskLevel::Caution),
+    ("zlib1.dll", "Сжатие zlib", "zlib Compression Library", "Широко используемая библиотека сжатия данных DEFLATE.", "Common DEFLATE data compression library.", "Не удаляйте из папок программ.", "Do not delete inside app directories.", RiskLevel::Caution),
+    ("sdl2.dll", "Библиотека SDL2", "Simple DirectMedia Layer 2", "Библиотека ввода, звука и окон для игр, эмуляторов и медиа-приложений.", "Cross-platform input, audio, and windowing library for games.", "Не удаляйте из папок игр и программ.", "Do not delete inside game/app folders.", RiskLevel::Caution),
+    // Games & Anti-Cheat
+    ("steam_api.dll", "Steamworks SDK", "Steamworks API (32-bit)", "Связывает 32-битную игру со Steam (облако, достижения, DRM).", "Steamworks API bridge for 32-bit games (achievements, cloud saves).", "Не удаляйте из папки игры.", "Do not delete from game folders.", RiskLevel::Caution),
+    ("steam_api64.dll", "Steamworks SDK", "Steamworks API (64-bit)", "Связывает 64-битную игру со Steam (облако, достижения, сетевая игра).", "Steamworks API bridge for 64-bit games.", "Не удаляйте из папки игры.", "Do not delete from game folders.", RiskLevel::Caution),
+    ("eossdk-win64-shipping.dll", "Epic Online Services", "Epic Online Services SDK", "Сетевая библиотека Epic Games (кроссплей, оверлей, лобби).", "Epic Online Services networking and overlay SDK.", "Не удаляйте из папки игры.", "Do not delete from game folders.", RiskLevel::Caution),
+    ("galaxy64.dll", "GOG Galaxy SDK", "GOG Galaxy SDK", "Интеграция игры с достижениями и облачными сохранениями GOG.", "GOG Galaxy client integration DLL.", "Не удаляйте из папки игры.", "Do not delete from game folders.", RiskLevel::Caution),
+    ("easyanticheat.sys", "Драйвер античита", "Easy Anti-Cheat Driver", "Драйвер уровня ядра античита Easy Anti-Cheat (используется онлайн-играми).", "Kernel-mode Easy Anti-Cheat driver for multiplayer games.", "Не удаляйте вручную — удаляйте вместе с игрой.", "Do not delete manually — remove via game uninstaller.", RiskLevel::Caution),
+    ("easyanticheat_eos.sys", "Драйвер античита", "Easy Anti-Cheat EOS Driver", "Обновлённый драйвер ядра Easy Anti-Cheat (Epic Online Services).", "Updated EOS kernel-mode Easy Anti-Cheat driver.", "Не удаляйте вручную.", "Do not delete manually.", RiskLevel::Caution),
+    ("bedaisy.sys", "Драйвер античита", "BattlEye Driver", "Драйвер уровня ядра античита BattlEye.", "Kernel-mode BattlEye anti-cheat driver.", "Не удаляйте вручную — штатно удаляется с играми.", "Do not delete manually — managed by BattlEye games.", RiskLevel::Caution),
+    ("vgk.sys", "Драйвер античита", "Riot Vanguard Driver", "Загружаемый при старте Windows драйвер ядра античита Riot Vanguard.", "Boot-time Riot Vanguard kernel anti-cheat driver.", "Удаляйте только штатным деинсталлятором Riot Vanguard!", "Remove only via the official Riot Vanguard uninstaller!", RiskLevel::Caution),
+    ("vgc.exe", "Служба античита", "Riot Vanguard Service", "Пользовательская служба античита Riot Vanguard.", "Riot Vanguard anti-cheat companion service executable.", "Удаляйте только штатно вместе с Valorant/LoL.", "Remove only via Riot Vanguard uninstaller.", RiskLevel::Caution),
+    ("physxcommon_x64.dll", "NVIDIA PhysX", "NVIDIA PhysX Runtime", "Физический движок NVIDIA PhysX для 3D-игр.", "NVIDIA PhysX physics simulation library for PC games.", "Не удаляйте из папки игры.", "Keep inside game folder.", RiskLevel::Caution),
+    ("fmod.dll", "Звуковой движок FMOD", "FMOD Audio Engine", "Аудиодвижок для музыки и пространственного звука в играх.", "FMOD interactive audio engine library used by games.", "Не удаляйте из папки игры.", "Keep inside game folder.", RiskLevel::Caution),
+    ("fmodstudio.dll", "Звуковой движок FMOD", "FMOD Studio Engine", "Расширенный модуль адаптивного звука FMOD Studio в играх.", "FMOD Studio adaptive audio runtime for games.", "Не удаляйте из папки игры.", "Keep inside game folder.", RiskLevel::Caution),
+    ("bink2w64.dll", "Видеодвижок Bink", "Bink Video 2 Codec", "Кодек воспроизведения игровых видеороликов RAD Game Tools Bink 2.", "RAD Bink 2 video playback library used in games.", "Не удаляйте из папки игры.", "Keep inside game folder.", RiskLevel::Caution),
+    ("unityplayer.dll", "Движок Unity", "Unity Engine Player", "Главный исполняемый модуль 3D-движка Unity для игр и приложений.", "Core Unity game engine runtime library.", "Не удаляйте из папки игры.", "Keep inside game folder.", RiskLevel::Caution),
+    ("gameassembly.dll", "Сборка Unity IL2CPP", "Unity IL2CPP Assembly", "Скомпилированная логика игры на Unity (IL2CPP).", "Compiled game logic library generated by Unity IL2CPP.", "Не удаляйте из папки игры.", "Keep inside game folder.", RiskLevel::Caution),
 ];
 
 const KNOWN_FOLDERS: &[KbRow] = &[
@@ -1349,7 +2505,137 @@ const EXTENSIONS: &[KbRow] = &[
     ("pfx", "Контейнер ключей PFX", "PFX Private Key", "Зашифрованный контейнер сертификата и приватного ключа.", "PKCS#12 container holding certificate and private key.", "Осторожно: хранит критичные ключи подписи/доступа!", "Caution: holds sensitive signing/auth keys!", RiskLevel::Danger),
 ];
 
-/// Looks up offline knowledge for a file or folder by exact name, relative path, prefix, or extension.
+fn lookup_dll_family_pattern(name_low: &str, lang: Language) -> Option<FileKnowledge> {
+    let make = |cat_ru, cat_en, pur_ru, pur_en, adv_ru, adv_en, ds: DeletionSafety, win_bin: bool| {
+        FileKnowledge {
+            category_label: tr(lang, cat_ru, cat_en).to_string(),
+            purpose: tr(lang, pur_ru, pur_en).to_string(),
+            deletion_advice: tr(lang, adv_ru, adv_en).to_string(),
+            deletion_safety: ds,
+            risk: ds.to_legacy_risk(),
+            exact_match: true,
+            expect_system_dir: false,
+            dual_use_note: None,
+            is_windows_binary: win_bin,
+            is_lolbas_class: false,
+            source_label: "TrixWinTweaker Offline KB",
+        }
+    };
+
+    if name_low.ends_with(".dll") {
+        if name_low.starts_with("api-ms-win-") || name_low.starts_with("ext-ms-win-") {
+            return Some(make(
+                "Модуль Windows API Set",
+                "Windows API Set Forwarder",
+                "Служебная библиотека-переадресатор функций современного Win32/UCRT API.",
+                "Virtual/forwarder DLL routing calls to core Windows API implementations.",
+                "Не удаляйте — сломает запуск многих программ и игр.",
+                "Do not delete — breaks many apps and games.",
+                DeletionSafety::NotRecommended,
+                true,
+            ));
+        }
+        if name_low.starts_with("python3") {
+            return Some(make(
+                "Интерпретатор Python",
+                "Python Runtime DLL",
+                "Библиотека среды выполнения Python 3.x для скриптов, ИИ и утилит.",
+                "Python 3.x runtime DLL powering scripts, AI tools, and apps.",
+                "Не удаляйте из активной папки Python или программы.",
+                "Do not delete from an active Python or app folder.",
+                DeletionSafety::Caution,
+                false,
+            ));
+        }
+        if name_low.starts_with("vcruntime")
+            || name_low.starts_with("msvcp")
+            || name_low.starts_with("msvcr")
+        {
+            return Some(make(
+                "Visual C++ Runtime",
+                "Visual C++ Runtime DLL",
+                "Компонент распространяемого пакета Microsoft Visual C++ Redistributable.",
+                "Microsoft Visual C++ Redistributable runtime component.",
+                "Не удаляйте вручную — нужен установленным программам.",
+                "Do not delete manually — required by installed apps.",
+                DeletionSafety::Caution,
+                false,
+            ));
+        }
+        if name_low.starts_with("libssl-") || name_low.starts_with("libcrypto-") {
+            return Some(make(
+                "Криптография OpenSSL",
+                "OpenSSL Library",
+                "Библиотека защищённых TLS/SSL-соединений и шифрования OpenSSL.",
+                "OpenSSL TLS/SSL and cryptography shared library.",
+                "Не удаляйте из папок программ — сломает сеть и авторизацию.",
+                "Leave intact inside app folders — required for HTTPS/crypto.",
+                DeletionSafety::Caution,
+                false,
+            ));
+        }
+        if name_low.starts_with("qt5") || name_low.starts_with("qt6") {
+            return Some(make(
+                "Фреймворк Qt",
+                "Qt GUI Framework DLL",
+                "Модуль кроссплатформенного графического фреймворка Qt 5/6.",
+                "Qt 5/6 cross-platform GUI framework module.",
+                "Не удаляйте из папок установленных программ.",
+                "Do not delete inside installed app folders.",
+                DeletionSafety::Caution,
+                false,
+            ));
+        }
+        if name_low.starts_with("avcodec-")
+            || name_low.starts_with("avformat-")
+            || name_low.starts_with("avutil-")
+            || name_low.starts_with("swscale-")
+            || name_low.starts_with("swresample-")
+        {
+            return Some(make(
+                "Мультимедиа FFmpeg",
+                "FFmpeg Codec Library",
+                "Компонент декодирования/кодирования видео и аудио FFmpeg.",
+                "FFmpeg audio/video codec and processing component.",
+                "Не удаляйте из папок плееров, редакторов и лаунчеров.",
+                "Leave intact inside media apps and editors.",
+                DeletionSafety::Caution,
+                false,
+            ));
+        }
+        if name_low.starts_with("cudart64_")
+            || name_low.starts_with("cublas64_")
+            || name_low.starts_with("cudnn")
+        {
+            return Some(make(
+                "NVIDIA CUDA / cuDNN",
+                "NVIDIA CUDA / cuDNN DLL",
+                "Библиотека ускорения ИИ и математических вычислений на GPU NVIDIA.",
+                "NVIDIA CUDA / cuDNN GPU acceleration runtime library.",
+                "Не удаляйте из рабочих AI-проектов и драйверов.",
+                "Do not delete from active AI projects or runtimes.",
+                DeletionSafety::Caution,
+                false,
+            ));
+        }
+        if name_low.starts_with("nvngx_") {
+            return Some(make(
+                "NVIDIA NGX / DLSS",
+                "NVIDIA NGX AI Module",
+                "Модуль графических AI-технологий NVIDIA (DLSS/RR/FG).",
+                "NVIDIA NGX graphics AI technology module (DLSS/RR/FG).",
+                "Не удаляйте из папок игр и драйверов.",
+                "Keep inside game and driver folders.",
+                DeletionSafety::Caution,
+                false,
+            ));
+        }
+    }
+    None
+}
+
+/// Looks up offline knowledge for a file or folder:
+/// verified overlay (by filename) -> built-in dual-use/exact entries -> DLL family patterns -> extensions / folders / Winapp2.
 pub fn lookup_file_knowledge(
     name: &str,
     full_path: &str,
@@ -1361,46 +2647,112 @@ pub fn lookup_file_knowledge(
     let path_low = full_path.replace('/', "\\").to_lowercase();
 
     if !is_dir {
+        // 1. Optional user-imported verified KB overlay
+        if let Ok(guard) = overlay_slot().read() {
+            if let Some(ref loaded) = *guard {
+                if let Some(entry) = loaded
+                    .bundle
+                    .file_entries
+                    .iter()
+                    .find(|f| f.name_lower == name_low)
+                {
+                    let dual = match lang {
+                        Language::Ru => entry.dual_use_ru.clone(),
+                        Language::En => entry.dual_use_en.clone(),
+                    };
+                    let pick = |ru: &str, en: &str| match lang {
+                        Language::Ru => ru.to_string(),
+                        Language::En => en.to_string(),
+                    };
+                    return Some(FileKnowledge {
+                        category_label: pick(&entry.category_ru, &entry.category_en),
+                        purpose: pick(&entry.purpose_ru, &entry.purpose_en),
+                        deletion_advice: pick(&entry.deletion_advice_ru, &entry.deletion_advice_en),
+                        deletion_safety: entry.deletion_safety,
+                        risk: entry.deletion_safety.to_legacy_risk(),
+                        exact_match: true,
+                        expect_system_dir: entry.expect_system_dir,
+                        is_lolbas_class: dual.is_some(),
+                        dual_use_note: dual,
+                        is_windows_binary: entry.expect_system_dir,
+                        source_label: "Verified KB Overlay",
+                    });
+                }
+            }
+        }
+
+        // 2. Built-in dual-use Windows utilities
+        if let Some(row) = DUAL_USE_BINARIES.iter().find(|r| r.0 == name_low) {
+            return Some(to_dual_use_knowledge(row, lang));
+        }
+
+        // 3. Built-in exact files (OS files, core DLLs, VC++, GPU, Electron, anti-cheat)
         if let Some(row) = EXACT_FILES.iter().find(|r| r.0 == name_low) {
             return Some(to_knowledge(row, lang, true));
         }
+
         if name_low.starts_with("thumbcache_") && name_low.ends_with(".db") {
             return Some(FileKnowledge {
-                category_label: tr(lang, "Кэш эскизов Windows", "Windows Thumbnail Cache"),
+                category_label: tr(lang, "Кэш эскизов Windows", "Windows Thumbnail Cache")
+                    .to_string(),
                 purpose: tr(
                     lang,
                     "Миниатюры фотографий, видео и документов в Проводнике Windows.",
                     "Cached photo, video, and document thumbnails for File Explorer.",
-                ),
+                )
+                .to_string(),
                 deletion_advice: tr(
                     lang,
                     "Безопасно очищать — Windows создаст свежий кэш автоматически.",
                     "Safe to clear — rebuilt automatically by Windows.",
-                ),
+                )
+                .to_string(),
+                deletion_safety: DeletionSafety::SafeToDelete,
                 risk: RiskLevel::Safe,
                 exact_match: true,
+                expect_system_dir: false,
+                dual_use_note: None,
+                is_windows_binary: false,
+                is_lolbas_class: false,
+                source_label: "TrixWinTweaker Offline KB",
             });
         }
         if name_low.starts_with("iconcache_") && name_low.ends_with(".db") {
             return Some(FileKnowledge {
-                category_label: tr(lang, "Кэш значков Windows", "Windows Icon Cache"),
+                category_label: tr(lang, "Кэш значков Windows", "Windows Icon Cache")
+                    .to_string(),
                 purpose: tr(
                     lang,
                     "Кэш иконок программ и файлов для быстрого отображения в Проводнике.",
                     "Cached app and file icons for fast Explorer rendering.",
-                ),
+                )
+                .to_string(),
                 deletion_advice: tr(
                     lang,
                     "Безопасно очищать — пересоздаётся автоматически.",
                     "Safe to clear — automatically rebuilt.",
-                ),
+                )
+                .to_string(),
+                deletion_safety: DeletionSafety::SafeToDelete,
                 risk: RiskLevel::Safe,
                 exact_match: true,
+                expect_system_dir: false,
+                dual_use_note: None,
+                is_windows_binary: false,
+                is_lolbas_class: false,
+                source_label: "TrixWinTweaker Offline KB",
             });
         }
+
+        // 4. Known DLL family patterns
+        if let Some(pat) = lookup_dll_family_pattern(&name_low, lang) {
+            return Some(pat);
+        }
+
+        // 5. Extension fallback
         if !ext_lower.is_empty() {
             if let Some(row) = EXTENSIONS.iter().find(|r| r.0 == ext_lower) {
-                return Some(to_knowledge(row, lang, false));
+                return Some(to_extension_knowledge(row, lang));
             }
         }
         return None;
@@ -1418,16 +2770,24 @@ pub fn lookup_file_knowledge(
     }
     if let Some((cat, advice, risk)) = crate::tweaks::winapp2::describe_winapp2_path(&path_low, lang)
     {
+        let ds = DeletionSafety::from_legacy_soft(risk);
         return Some(FileKnowledge {
-            category_label: cat,
+            category_label: cat.to_string(),
             purpose: tr(
                 lang,
                 "Папка распознана встроенной базой очистки Winapp2 / Winsys.",
                 "Recognized by the built-in Winapp2 / Winsys cleanup database.",
-            ),
-            deletion_advice: advice,
-            risk,
+            )
+            .to_string(),
+            deletion_advice: advice.to_string(),
+            deletion_safety: ds,
+            risk: ds.to_legacy_risk(),
             exact_match: true,
+            expect_system_dir: false,
+            dual_use_note: None,
+            is_windows_binary: false,
+            is_lolbas_class: false,
+            source_label: "TrixWinTweaker Offline KB",
         });
     }
     None
@@ -1442,20 +2802,24 @@ mod tests {
         let hib = lookup_file_knowledge("hiberfil.sys", r"C:\hiberfil.sys", false, "sys", Language::Ru)
             .expect("hiberfil.sys");
         assert_eq!(hib.risk, RiskLevel::Danger);
+        assert_eq!(hib.deletion_safety, DeletionSafety::Blocked);
         assert!(hib.exact_match);
 
         let svc = lookup_file_knowledge("svchost.exe", r"C:\Windows\System32\svchost.exe", false, "exe", Language::En)
             .expect("svchost.exe");
         assert_eq!(svc.risk, RiskLevel::Danger);
+        assert_eq!(svc.deletion_safety, DeletionSafety::Blocked);
         assert!(svc.purpose.contains("services"));
 
         let sxs = lookup_file_knowledge("WinSxS", r"C:\Windows\WinSxS", true, "", Language::Ru)
             .expect("WinSxS");
         assert_eq!(sxs.risk, RiskLevel::Danger);
+        assert_eq!(sxs.deletion_safety, DeletionSafety::Blocked);
 
         let gl = lookup_file_knowledge("GLCache", r"C:\Users\trix\AppData\Local\NVIDIA\GLCache", true, "", Language::Ru)
             .expect("GLCache");
         assert_eq!(gl.risk, RiskLevel::Safe);
+        assert_eq!(gl.deletion_safety, DeletionSafety::SafeToDelete);
 
         let nm = lookup_file_knowledge("node_modules", r"D:\app\node_modules", true, "", Language::En)
             .expect("node_modules");
@@ -1477,6 +2841,10 @@ mod tests {
             .expect(".dmp");
         assert_eq!(dmp.risk, RiskLevel::Safe);
 
+        let pfx = lookup_file_knowledge("cert.pfx", r"D:\cert.pfx", false, "pfx", Language::En)
+            .expect(".pfx");
+        assert_eq!(pfx.deletion_safety, DeletionSafety::NotRecommended);
+
         // Winapp2 fallback hint works without overriding OS critical entries
         let vs_pkg = lookup_file_knowledge(
             "Packages",
@@ -1486,7 +2854,7 @@ mod tests {
             Language::Ru,
         )
         .expect("VS Packages Winapp2 hint");
-        assert_eq!(vs_pkg.risk, RiskLevel::Danger);
+        assert_eq!(vs_pkg.deletion_safety, DeletionSafety::NotRecommended);
 
         let ota = lookup_file_knowledge(
             "ota-artifacts",
@@ -1500,10 +2868,176 @@ mod tests {
     }
 
     #[test]
-    fn combines_risk_choosing_strictest() {
+    fn resolves_expanded_dll_and_dual_use_entries() {
+        let vc = lookup_file_knowledge("vcruntime140.dll", r"C:\app\vcruntime140.dll", false, "dll", Language::En)
+            .expect("vcruntime140.dll");
+        assert_eq!(vc.deletion_safety, DeletionSafety::Caution);
+        assert!(vc.purpose.contains("Visual C++"));
+
+        let dlss = lookup_file_knowledge("nvngx_dlss.dll", r"D:\Games\nvngx_dlss.dll", false, "dll", Language::Ru)
+            .expect("nvngx_dlss.dll");
+        assert!(dlss.category_label.contains("DLSS"));
+
+        let apiset = lookup_file_knowledge(
+            "api-ms-win-core-file-l1-1-0.dll",
+            r"C:\Windows\System32\api-ms-win-core-file-l1-1-0.dll",
+            false,
+            "dll",
+            Language::En,
+        )
+        .expect("api-ms-win forwarder");
+        assert!(apiset.is_windows_binary);
+        assert_eq!(apiset.deletion_safety, DeletionSafety::NotRecommended);
+
+        let certutil = lookup_file_knowledge(
+            "certutil.exe",
+            r"C:\Windows\System32\certutil.exe",
+            false,
+            "exe",
+            Language::Ru,
+        )
+        .expect("certutil.exe");
+        assert!(certutil.is_lolbas_class);
+        assert!(certutil.dual_use_note.is_some());
+        assert_eq!(certutil.deletion_safety, DeletionSafety::Blocked);
+
+        let vgk = lookup_file_knowledge("vgk.sys", r"C:\Program Files\Riot Vanguard\vgk.sys", false, "sys", Language::En)
+            .expect("vgk.sys");
+        assert!(vgk.purpose.contains("Vanguard"));
+    }
+
+    #[test]
+    fn detects_path_masquerading_for_critical_binaries() {
+        assert!(detect_path_masquerading(
+            "svchost.exe",
+            r"C:\Windows\System32\svchost.exe",
+            Some("svchost.exe"),
+            Language::Ru,
+        )
+        .is_none());
+
+        assert!(detect_path_masquerading(
+            "svchost.exe",
+            r"C:\Users\trix\AppData\Local\Temp\svchost.exe",
+            None,
+            Language::Ru,
+        )
+        .is_some());
+
+        assert!(detect_path_masquerading(
+            "helper.exe",
+            r"C:\Users\trix\Downloads\helper.exe",
+            Some("lsass.exe"),
+            Language::En,
+        )
+        .is_some());
+
+        assert!(detect_path_masquerading(
+            "svchost.exe",
+            r"C:\Windows.old\Windows\System32\svchost.exe",
+            Some("svchost.exe"),
+            Language::En,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn kb_bundle_zstd_sha256_roundtrip_and_rejection_checks() {
+        #[cfg(target_os = "windows")]
+        {
+            let test_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            let bundle = KbOverlayBundle {
+                schema_version: KB_SCHEMA_VERSION,
+                data_version: "2026.05.99".to_string(),
+                source_label: "UnitTest KB".to_string(),
+                hash_entries: vec![KbHashEntry {
+                    sha256: test_hash.to_string(),
+                    name: "evil_sample.dll".to_string(),
+                    publisher: None,
+                    category_ru: "Тест".to_string(),
+                    category_en: "Test".to_string(),
+                    purpose_ru: "Тестовый хэш".to_string(),
+                    purpose_en: "Test hash".to_string(),
+                    deletion_advice_ru: "Удалить".to_string(),
+                    deletion_advice_en: "Delete".to_string(),
+                    deletion_safety: DeletionSafety::SafeToDelete,
+                    is_known_threat: true,
+                    is_known_legitimate: false,
+                    source: "UnitTest".to_string(),
+                }],
+                file_entries: vec![],
+            };
+            let (zst, sha) = encode_kb_bundle(&bundle).expect("encode");
+            let decoded = verify_and_decode_kb_bundle(&zst, &sha).expect("verify ok");
+            assert_eq!(decoded.data_version, "2026.05.99");
+            assert_eq!(decoded.hash_entries.len(), 1);
+
+            // Wrong SHA-256 rejected BEFORE decompressing
+            let bad_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+            assert!(verify_and_decode_kb_bundle(&zst, bad_sha).is_err());
+
+            // Corrupt zstd rejected
+            let bad_bytes = b"not-zstd";
+            let bad_bytes_sha = sha256_bytes_hex(bad_bytes).unwrap();
+            assert!(verify_and_decode_kb_bundle(bad_bytes, &bad_bytes_sha).is_err());
+
+            // Incompatible schema version rejected
+            let mut bad_schema = bundle.clone();
+            bad_schema.schema_version = KB_SCHEMA_VERSION + 99;
+            let raw = serde_json::to_vec(&bad_schema).unwrap();
+            let comp = zstd_native::compress(&raw, 3).unwrap();
+            let comp_sha = sha256_bytes_hex(&comp).unwrap();
+            assert!(verify_and_decode_kb_bundle(&comp, &comp_sha).is_err());
+
+            // Invalid hash entry digest rejected
+            let mut bad_entry = bundle.clone();
+            bad_entry.hash_entries[0].sha256 = "short".to_string();
+            let raw2 = serde_json::to_vec(&bad_entry).unwrap();
+            let comp2 = zstd_native::compress(&raw2, 3).unwrap();
+            let comp2_sha = sha256_bytes_hex(&comp2).unwrap();
+            assert!(verify_and_decode_kb_bundle(&comp2, &comp2_sha).is_err());
+
+            // Activate overlay in memory slot temporarily and confirm SHA-256 lookup works
+            {
+                let mut g = overlay_slot().write().unwrap();
+                *g = Some(LoadedKbOverlay {
+                    bundle: decoded,
+                    sha256: sha,
+                });
+            }
+            let hit = lookup_hash_knowledge(test_hash).expect("hash hit");
+            assert!(hit.is_known_threat);
+            assert_eq!(hit.name, "evil_sample.dll");
+            {
+                let mut g = overlay_slot().write().unwrap();
+                *g = None;
+            }
+        }
+    }
+
+    #[test]
+    fn combines_risk_and_deletion_safety_choosing_strictest() {
         assert_eq!(combine_risk(RiskLevel::Safe, RiskLevel::Safe), RiskLevel::Safe);
         assert_eq!(combine_risk(RiskLevel::Safe, RiskLevel::Caution), RiskLevel::Caution);
         assert_eq!(combine_risk(RiskLevel::Caution, RiskLevel::Danger), RiskLevel::Danger);
         assert_eq!(combine_risk(RiskLevel::Danger, RiskLevel::Safe), RiskLevel::Danger);
+
+        assert_eq!(
+            DeletionSafety::combine(DeletionSafety::SafeToDelete, DeletionSafety::Caution),
+            DeletionSafety::Caution
+        );
+        assert_eq!(
+            DeletionSafety::combine(DeletionSafety::Caution, DeletionSafety::NotRecommended),
+            DeletionSafety::NotRecommended
+        );
+        assert_eq!(
+            DeletionSafety::combine(DeletionSafety::NotRecommended, DeletionSafety::Blocked),
+            DeletionSafety::Blocked
+        );
+        assert_eq!(
+            DeletionSafety::combine(DeletionSafety::Blocked, DeletionSafety::SafeToDelete),
+            DeletionSafety::Blocked
+        );
+        assert_eq!(KB_SOURCE_AUDIT.len(), 6);
     }
 }

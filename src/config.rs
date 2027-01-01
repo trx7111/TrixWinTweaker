@@ -73,6 +73,37 @@ impl MapColorScheme {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScanPerfProfile {
+    #[default]
+    Auto,
+    Eco,
+    Balanced,
+    MaxSpeed,
+}
+
+impl ScanPerfProfile {
+    pub const ALL: [ScanPerfProfile; 4] = [
+        ScanPerfProfile::Auto,
+        ScanPerfProfile::Eco,
+        ScanPerfProfile::Balanced,
+        ScanPerfProfile::MaxSpeed,
+    ];
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (ScanPerfProfile::Auto, Language::Ru) => "Авто",
+            (ScanPerfProfile::Auto, Language::En) => "Auto",
+            (ScanPerfProfile::Eco, Language::Ru) => "Тихий",
+            (ScanPerfProfile::Eco, Language::En) => "Eco",
+            (ScanPerfProfile::Balanced, Language::Ru) => "Баланс",
+            (ScanPerfProfile::Balanced, Language::En) => "Balanced",
+            (ScanPerfProfile::MaxSpeed, Language::Ru) => "Макс.",
+            (ScanPerfProfile::MaxSpeed, Language::En) => "Max",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DiskAnalyzerSettings {
     #[serde(default)]
@@ -89,6 +120,8 @@ pub struct DiskAnalyzerSettings {
     pub show_map_labels: bool,
     #[serde(default)]
     pub map_color_scheme: MapColorScheme,
+    #[serde(default)]
+    pub scan_perf_profile: ScanPerfProfile,
 }
 
 impl Default for DiskAnalyzerSettings {
@@ -101,6 +134,7 @@ impl Default for DiskAnalyzerSettings {
             show_free_space_on_map: false,
             show_map_labels: true,
             map_color_scheme: MapColorScheme::ClassicWiz,
+            scan_perf_profile: ScanPerfProfile::Auto,
         }
     }
 }
@@ -142,7 +176,7 @@ impl AppConfig {
         crate::storage::load_config()
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    pub fn save(&self) -> Result<crate::storage::PersistStatus, String> {
         crate::storage::save_config(self)
     }
 }
@@ -168,6 +202,7 @@ mod tests {
                 show_free_space_on_map: true,
                 show_map_labels: false,
                 map_color_scheme: MapColorScheme::CyberNeon,
+                scan_perf_profile: ScanPerfProfile::Balanced,
             },
         };
         let json = serde_json::to_string_pretty(&original).expect("serialize");
@@ -191,6 +226,7 @@ mod tests {
         assert!(!parsed.disk_settings.show_free_space_on_map);
         assert!(parsed.disk_settings.show_map_labels);
         assert_eq!(parsed.disk_settings.map_color_scheme, MapColorScheme::ClassicWiz);
+        assert_eq!(parsed.disk_settings.scan_perf_profile, ScanPerfProfile::Auto);
 
         // Legacy ThemeId alias migration checks
         let legacy_adamx: ThemeId = serde_json::from_str("\"AdamxDark\"").expect("adamx");

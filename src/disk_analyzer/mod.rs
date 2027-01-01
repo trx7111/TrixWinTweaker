@@ -11,8 +11,9 @@ pub mod smart_uninstall;
 pub mod snapshots;
 pub mod volumes;
 pub mod walk_scanner;
+pub mod watcher;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -23,29 +24,36 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwapOption;
 use eframe::egui;
 
-use crate::config::MapColorScheme;
+use crate::config::{MapColorScheme, ScanPerfProfile};
 use crate::i18n::{format_bytes_lang, tr, Language, SizeUnit};
 use crate::tweaks::cleanup::is_running_as_admin;
 
 pub use duplicates::{DuplicateDeleteReport, DuplicateProgress, DuplicateReport};
-pub use file_kb::{combine_risk, lookup_file_knowledge};
+pub use file_kb::{
+    clear_kb_overlay, combine_risk, detect_path_masquerading, install_verified_kb_overlay,
+    kb_overlay_info, lookup_file_knowledge, CyberVerdict, DeletionSafety,
+    KB_DATA_VERSION, KB_SCHEMA_VERSION,
+};
 pub use file_ops::{
     clipboard_has_files, format_node_details_clipboard, open_cmd_in_dir, set_clipboard_files,
     show_in_explorer, ClipboardFileOp,
 };
 pub use lookup::{
-    open_https_url, DefenderVerdict, LookupEvent, LookupKind, LookupResult, SignatureStatus,
+    open_https_url, DefenderVerdict, LocalFileInspection, LookupEvent, LookupKind, LookupResult,
+    SignatureStatus,
 };
 pub use smart_uninstall::{
     SmartAnalysisEvent, SmartExecEvent, SmartExecReport, SmartRemovalMode, SmartUninstallPlan,
 };
 pub use model::{
-    ext_description, format_unix_datetime, MapMode, ScanSnapshot, ScanTarget, SizeMode, NO_NODE,
+    ext_description, format_unix_datetime, MapMode, ScanEngine, ScanProfile, ScanSnapshot,
+    ScanTarget, SizeMode, NO_NODE,
 };
 pub use renderer::{HitArc, MapRendererHandle, RenderOutput, RenderRequest};
 pub use safety::{classify_path_safety, PathSafety};
 pub use snapshots::{DiffKind, DiffReport};
 pub use volumes::{list_analyzer_volumes, query_volume_space, VolumeEntry};
+pub use watcher::{FsWatchEngine, FsWatchStatus, LiveFsEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeSortCol {
@@ -202,7 +210,7 @@ pub struct MapRenderKey {
 }
 
 enum ScanDoneMsg {
-    Finished(Result<Arc<ScanSnapshot>, String>),
+    Finished(Result<(Arc<ScanSnapshot>, Option<ScanProfile>, Option<watcher::UsnBaseline>), String>),
 }
 
 enum DialogResult {
@@ -211,13 +219,14 @@ enum DialogResult {
     SaveSnapshotZst(Option<PathBuf>),
     LoadSnapshotZst(Option<PathBuf>),
     ExportCsv(Option<(u32, PathBuf)>),
+    ImportKbOverlay(Option<PathBuf>),
 }
 
 enum FileOpDone {
     Deleted {
         node_id: u32,
-        permanent: bool,
-        res: Result<(usize, u64), String>,
+        live_volume_free: Option<u64>,
+        res: Result<file_ops::DeleteOutcome, String>,
     },
     Pasted {
         res: Result<(usize, u64), String>,
@@ -295,10 +304,26 @@ pub struct DiskAnalyzerController {
     lookup_cancel: Arc<AtomicBool>,
     lookup_rx: Option<Receiver<LookupEvent>>,
 
+    // Automatic fast 100% offline inspection for the selected file
+    pub local_inspect_cache: HashMap<(String, u64, u32), LocalFileInspection>,
+    pub active_local_inspect: Option<LocalFileInspection>,
+    pub local_inspect_loading_path: Option<String>,
+    local_inspect_cancel: Arc<AtomicBool>,
+    local_inspect_rx: Option<Receiver<((String, u64, u32), LocalFileInspection)>>,
+    last_inspected_node: Option<(usize, u32)>,
+
+    // Optional verified KB overlay import modal
+    pub kb_import_modal_open: bool,
+    pub kb_import_path: String,
+    pub kb_import_sha256: String,
+    pub kb_import_error: Option<String>,
+
     // Rich context menu, delete confirmation, file ops & Smart Uninstall
     pub context_menu: Option<DiskContextMenuState>,
     pub pending_delete: Option<PendingDeleteModal>,
     pub file_op_busy: bool,
+    pub session_recycled_bytes: u64,
+    pub session_permanently_freed_bytes: u64,
     file_op_rx: Option<Receiver<FileOpDone>>,
     pub smart_modal: Option<SmartUninstallModalState>,
     smart_analysis_rx: Option<Receiver<SmartAnalysisEvent>>,
@@ -309,11 +334,17 @@ pub struct DiskAnalyzerController {
     last_snap_ptr: usize,
 
     pub is_scanning: bool,
+    pub scan_perf_profile: ScanPerfProfile,
+    pub last_scan_profile: Option<ScanProfile>,
     pub scan_progress_records: Arc<AtomicU64>,
     pub scan_cancel: Arc<AtomicBool>,
     pub scan_started_at: Option<Instant>,
     pub scan_error: Option<String>,
     scan_done_rx: Option<Receiver<ScanDoneMsg>>,
+    watcher: Option<watcher::FsWatcherHandle>,
+    pub watch_status: FsWatchStatus,
+    file_index_map: HashMap<u64, u32>,
+    watch_root_path: Option<PathBuf>,
 
     pub current_root_node: u32,
     pub selected_node: Option<u32>,
@@ -393,9 +424,21 @@ impl Default for DiskAnalyzerController {
             lookup_state: None,
             lookup_cancel: Arc::new(AtomicBool::new(false)),
             lookup_rx: None,
+            local_inspect_cache: HashMap::new(),
+            active_local_inspect: None,
+            local_inspect_loading_path: None,
+            local_inspect_cancel: Arc::new(AtomicBool::new(false)),
+            local_inspect_rx: None,
+            last_inspected_node: None,
+            kb_import_modal_open: false,
+            kb_import_path: String::new(),
+            kb_import_sha256: String::new(),
+            kb_import_error: None,
             context_menu: None,
             pending_delete: None,
             file_op_busy: false,
+            session_recycled_bytes: 0,
+            session_permanently_freed_bytes: 0,
             file_op_rx: None,
             smart_modal: None,
             smart_analysis_rx: None,
@@ -404,11 +447,17 @@ impl Default for DiskAnalyzerController {
             active_snapshot: None,
             last_snap_ptr: 0,
             is_scanning: false,
+            scan_perf_profile: ScanPerfProfile::Auto,
+            last_scan_profile: None,
             scan_progress_records: Arc::new(AtomicU64::new(0)),
             scan_cancel: Arc::new(AtomicBool::new(false)),
             scan_started_at: None,
             scan_error: None,
             scan_done_rx: None,
+            watcher: None,
+            watch_status: FsWatchStatus::Inactive,
+            file_index_map: HashMap::new(),
+            watch_root_path: None,
             current_root_node: 0,
             selected_node: None,
             hovered_node: None,
@@ -496,8 +545,18 @@ impl DiskAnalyzerController {
         }
     }
 
+    pub fn stop_watcher(&mut self) {
+        if let Some(mut w) = self.watcher.take() {
+            w.stop();
+        }
+        self.file_index_map.clear();
+        self.watch_root_path = None;
+        self.watch_status = FsWatchStatus::Inactive;
+    }
+
     pub fn cancel_scan(&mut self) {
         self.scan_cancel.store(true, Ordering::Relaxed);
+        self.stop_watcher();
     }
 
     pub fn trigger_sunburst_anim(&mut self, reduced_motion: bool) {
@@ -635,11 +694,12 @@ impl DiskAnalyzerController {
                 let res = if permanent {
                     file_ops::delete_permanently_fast(&path)
                 } else {
-                    file_ops::delete_to_recycle_bin(&path).map(|b| (1, b))
+                    file_ops::delete_to_recycle_bin(&path)
                 };
+                let live_volume_free = file_ops::query_volume_free_bytes(&path.to_string_lossy());
                 let _ = tx.send(FileOpDone::Deleted {
                     node_id,
-                    permanent,
+                    live_volume_free,
                     res,
                 });
                 ctx_bg.request_repaint();
@@ -1114,6 +1174,8 @@ impl DiskAnalyzerController {
         if self.is_scanning {
             self.cancel_scan();
         }
+        self.stop_watcher();
+        self.last_scan_profile = None;
         self.ensure_renderer(ctx);
         self.selected_target = Some(target.clone());
         self.target_menu_open = false;
@@ -1123,6 +1185,8 @@ impl DiskAnalyzerController {
         self.current_root_node = 0;
         self.selected_node = None;
         self.hovered_node = None;
+        self.session_recycled_bytes = 0;
+        self.session_permanently_freed_bytes = 0;
         self.filter_ext = None;
         self.expanded_dirs.clear();
         self.expanded_dirs.insert(0);
@@ -1139,6 +1203,7 @@ impl DiskAnalyzerController {
 
         let live_slot = self.live_snapshot.clone();
         let label = target.display_label(lang);
+        let perf_profile = self.scan_perf_profile;
         let is_admin = is_running_as_admin();
         let ctx_bg = ctx.clone();
 
@@ -1155,7 +1220,7 @@ impl DiskAnalyzerController {
                      tot: u64,
                      free: u64,
                      slot: &Arc<ArcSwapOption<ScanSnapshot>>|
-                     -> Result<ScanSnapshot, String> {
+                     -> Result<(Arc<ScanSnapshot>, ScanProfile, Option<watcher::UsnBaseline>), String> {
                         let is_ntfs = vol_fs.eq_ignore_ascii_case("NTFS");
                         if is_admin && is_ntfs {
                             match mft_scanner::scan_ntfs_volume(
@@ -1163,12 +1228,14 @@ impl DiskAnalyzerController {
                                 vol_lbl.clone(),
                                 tot,
                                 free,
+                                perf_profile,
+                                color_scheme,
                                 slot,
                                 &cancel,
                                 &prog,
                                 &on_tick,
                             ) {
-                                Ok(snap) => Ok(snap),
+                                Ok(out) => Ok((out.snapshot, out.profile, out.usn_baseline)),
                                 Err(_) if !cancel.load(Ordering::Relaxed) => {
                                     let root = PathBuf::from(format!("{vol_letter}:\\"));
                                     walk_scanner::scan_folders_parallel(
@@ -1176,11 +1243,14 @@ impl DiskAnalyzerController {
                                         vol_lbl,
                                         tot,
                                         free,
+                                        perf_profile,
+                                        color_scheme,
                                         slot,
                                         &cancel,
                                         &prog,
                                         &on_tick,
                                     )
+                                    .map(|out| (out.snapshot, out.profile, None))
                                 }
                                 Err(e) => Err(e),
                             }
@@ -1191,15 +1261,21 @@ impl DiskAnalyzerController {
                                 vol_lbl,
                                 tot,
                                 free,
+                                perf_profile,
+                                color_scheme,
                                 slot,
                                 &cancel,
                                 &prog,
                                 &on_tick,
                             )
+                            .map(|out| (out.snapshot, out.profile, None))
                         }
                     };
 
-                let res: Result<ScanSnapshot, String> = match target {
+                let final_res: Result<
+                    (Arc<ScanSnapshot>, Option<ScanProfile>, Option<watcher::UsnBaseline>),
+                    String,
+                > = match target {
                     ScanTarget::Volume {
                         letter,
                         fs,
@@ -1213,7 +1289,8 @@ impl DiskAnalyzerController {
                         total_bytes,
                         free_bytes,
                         &live_slot,
-                    ),
+                    )
+                    .map(|(snap, prof, usn)| (snap, Some(prof), usn)),
                     ScanTarget::Folder(p) => {
                         let (tot, free) = query_volume_space(&p);
                         walk_scanner::scan_folders_parallel(
@@ -1221,11 +1298,14 @@ impl DiskAnalyzerController {
                             label,
                             tot,
                             free,
+                            perf_profile,
+                            color_scheme,
                             &live_slot,
                             &cancel,
                             &prog,
                             &on_tick,
                         )
+                        .map(|out| (out.snapshot, Some(out.profile), None))
                     }
                     ScanTarget::MultiFolders(list) => {
                         let (tot, free) = list
@@ -1237,11 +1317,14 @@ impl DiskAnalyzerController {
                             label,
                             tot,
                             free,
+                            perf_profile,
+                            color_scheme,
                             &live_slot,
                             &cancel,
                             &prog,
                             &on_tick,
                         )
+                        .map(|out| (out.snapshot, Some(out.profile), None))
                     }
                     ScanTarget::MultiTargets { volumes, folders } => {
                         let mut parts = Vec::with_capacity(volumes.len() + folders.len());
@@ -1256,7 +1339,7 @@ impl DiskAnalyzerController {
                             } else {
                                 format!("[{}:] {}", vol.letter, vol.label)
                             };
-                            if let Ok(mut s) = scan_one_volume(
+                            if let Ok((arc, _, _)) = scan_one_volume(
                                 vol.letter,
                                 vl,
                                 vol.fs,
@@ -1264,7 +1347,8 @@ impl DiskAnalyzerController {
                                 vol.free_bytes,
                                 &sub_slot,
                             ) {
-                                s.apply_ranked_colors(color_scheme);
+                                sub_slot.store(None);
+                                let s = Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone());
                                 parts.push(s);
                                 let merged_live =
                                     model::merge_snapshots(parts.clone(), label.clone(), color_scheme);
@@ -1282,16 +1366,21 @@ impl DiskAnalyzerController {
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| folder.to_string_lossy().into_owned());
-                            if let Ok(s) = walk_scanner::scan_folders_parallel(
+                            if let Ok(out) = walk_scanner::scan_folders_parallel(
                                 vec![folder],
                                 fl,
                                 tot,
                                 free,
+                                perf_profile,
+                                color_scheme,
                                 &sub_slot,
                                 &cancel,
                                 &prog,
                                 &on_tick,
                             ) {
+                                sub_slot.store(None);
+                                let s =
+                                    Arc::try_unwrap(out.snapshot).unwrap_or_else(|a| (*a).clone());
                                 parts.push(s);
                                 let merged_live =
                                     model::merge_snapshots(parts.clone(), label.clone(), color_scheme);
@@ -1307,24 +1396,30 @@ impl DiskAnalyzerController {
                             )
                             .to_string())
                         } else {
-                            Ok(model::merge_snapshots(parts, label, color_scheme))
+                            Ok((
+                                Arc::new(model::merge_snapshots(parts, label, color_scheme)),
+                                None,
+                                None,
+                            ))
                         }
                     }
-                    ScanTarget::MftFile(p) => {
-                        mft_scanner::scan_mft_file(&p, &live_slot, &cancel, &prog, &on_tick)
-                    }
-                    ScanTarget::CsvFile(p) => {
-                        let res = model::import_csv_snapshot(&p);
-                        if let Ok(ref snap) = res {
-                            live_slot.store(Some(Arc::new(snap.clone())));
-                        }
-                        res
-                    }
+                    ScanTarget::MftFile(p) => mft_scanner::scan_mft_file(
+                        &p,
+                        perf_profile,
+                        color_scheme,
+                        &live_slot,
+                        &cancel,
+                        &prog,
+                        &on_tick,
+                    )
+                    .map(|out| (out.snapshot, Some(out.profile), None)),
+                    ScanTarget::CsvFile(p) => model::import_csv_snapshot(&p).map(|mut snap| {
+                        snap.apply_ranked_colors(color_scheme);
+                        let arc = Arc::new(snap);
+                        live_slot.store(Some(arc.clone()));
+                        (arc, None, None)
+                    }),
                 };
-                let final_res = res.map(|mut s| {
-                    s.apply_ranked_colors(color_scheme);
-                    Arc::new(s)
-                });
                 let _ = done_tx.send(ScanDoneMsg::Finished(final_res));
                 ctx_bg.request_repaint();
             })
@@ -1448,6 +1543,11 @@ impl DiskAnalyzerController {
                     }
                 }
                 DialogResult::ExportCsv(None) => {}
+                DialogResult::ImportKbOverlay(Some(path)) => {
+                    self.kb_import_path = path.to_string_lossy().into_owned();
+                    self.kb_import_error = None;
+                }
+                DialogResult::ImportKbOverlay(None) => {}
             }
         }
 
@@ -1536,6 +1636,29 @@ impl DiskAnalyzerController {
             self.lookup_rx = None;
         }
 
+        // 3c. Background offline local file inspection
+        let mut inspect_done = false;
+        if let Some(ref rx) = self.local_inspect_rx {
+            while let Ok((cache_key, insp)) = rx.try_recv() {
+                if self.local_inspect_cache.len() >= 256 {
+                    self.local_inspect_cache.clear();
+                }
+                let matches_active = self.active_snapshot.as_ref().zip(self.selected_node).is_some_and(
+                    |(snap, nid)| snap.node_path(nid).eq_ignore_ascii_case(&insp.path),
+                );
+                if matches_active {
+                    self.active_local_inspect = Some(insp.clone());
+                    self.local_inspect_loading_path = None;
+                }
+                self.local_inspect_cache.insert(cache_key, insp);
+                inspect_done = true;
+            }
+        }
+        if inspect_done {
+            self.local_inspect_rx = None;
+        }
+        self.ensure_local_inspection_for_selected(lang, ctx);
+
         // 4. Duplicate Recycle Bin delete result
         if let Some(ref rx) = self.dup_del_rx {
             if let Ok(rep) = rx.try_recv() {
@@ -1565,11 +1688,11 @@ impl DiskAnalyzerController {
                     rep.failed == 0,
                     match lang {
                         Language::Ru => format!(
-                            "В Корзину: {} ({freed_s}). Заблокировано: {}. Ошибок: {}.",
+                            "В Корзину: {} ({freed_s}, место занято до очистки Корзины). Заблокировано: {}. Ошибок: {}.",
                             rep.recycled, rep.blocked, rep.failed
                         ),
                         Language::En => format!(
-                            "Recycled: {} ({freed_s}). Blocked: {}. Failed: {}.",
+                            "Recycled: {} ({freed_s}, space remains used until Recycle Bin is emptied). Blocked: {}. Failed: {}.",
                             rep.recycled, rep.blocked, rep.failed
                         ),
                     },
@@ -1585,37 +1708,107 @@ impl DiskAnalyzerController {
                 match done {
                     FileOpDone::Deleted {
                         node_id,
-                        permanent,
+                        live_volume_free,
                         res,
                     } => match res {
-                        Ok((cnt, freed)) => {
+                        Ok(outcome) => {
                             if let Some(ref mut arc) = self.active_snapshot {
                                 let snap = Arc::make_mut(arc);
-                                snap.zero_out_subtree(node_id);
+                                snap.apply_node_state(node_id, outcome.state);
+                                if let Some(free) = live_volume_free {
+                                    if !snap.root_path.starts_with('[') {
+                                        snap.volume_free_bytes = free;
+                                    }
+                                }
                             }
-                            if self.selected_node == Some(node_id) {
+                            match outcome.state {
+                                model::FileNodeState::MovedToRecycleBin => {
+                                    self.session_recycled_bytes = self
+                                        .session_recycled_bytes
+                                        .saturating_add(outcome.moved_to_recycle_bytes);
+                                }
+                                model::FileNodeState::PermanentlyDeleted => {
+                                    self.session_permanently_freed_bytes = self
+                                        .session_permanently_freed_bytes
+                                        .saturating_add(outcome.physically_freed_bytes);
+                                }
+                                _ => {}
+                            }
+                            if self.selected_node == Some(node_id)
+                                && outcome.state != model::FileNodeState::Unconfirmed
+                            {
                                 self.selected_node = None;
                             }
                             self.last_render_key = None;
-                            let fs = format_bytes_lang(freed, lang);
-                            toast = Some((
-                                true,
-                                if permanent {
+                            let (ok, msg) = match outcome.state {
+                                model::FileNodeState::PermanentlyDeleted => {
+                                    let fs =
+                                        format_bytes_lang(outcome.physically_freed_bytes, lang);
+                                    (
+                                        true,
+                                        match lang {
+                                            Language::Ru => format!(
+                                                "Удалено безвозвратно: {} ({fs} физически освобождено).",
+                                                outcome.removed_items
+                                            ),
+                                            Language::En => format!(
+                                                "Permanently deleted: {} ({fs} physically freed).",
+                                                outcome.removed_items
+                                            ),
+                                        },
+                                    )
+                                }
+                                model::FileNodeState::MovedToRecycleBin => {
+                                    let fs =
+                                        format_bytes_lang(outcome.moved_to_recycle_bytes, lang);
+                                    (
+                                        true,
+                                        match lang {
+                                            Language::Ru => format!(
+                                                "Перемещено в Корзину: {fs} — место на диске остаётся занятым до очистки Корзины."
+                                            ),
+                                            Language::En => format!(
+                                                "Moved to Recycle Bin: {fs} — disk space remains used until Recycle Bin is emptied."
+                                            ),
+                                        },
+                                    )
+                                }
+                                model::FileNodeState::Unavailable => (
+                                    true,
                                     match lang {
                                         Language::Ru => {
-                                            format!("Удалено безвозвратно: {cnt} ({fs}).")
+                                            "Файл или папка больше недоступны на диске.".to_string()
                                         }
                                         Language::En => {
-                                            format!("Permanently deleted: {cnt} ({fs}).")
+                                            "File or folder is no longer available on disk."
+                                                .to_string()
                                         }
-                                    }
-                                } else {
+                                    },
+                                ),
+                                model::FileNodeState::Unconfirmed => (
+                                    false,
+                                    outcome.warning.unwrap_or_else(|| {
+                                        match lang {
+                                            Language::Ru => {
+                                                "Удаление не подтверждено: объект остался на диске."
+                                                    .to_string()
+                                            }
+                                            Language::En => {
+                                                "Deletion unconfirmed: object remains on disk."
+                                                    .to_string()
+                                            }
+                                        }
+                                    }),
+                                ),
+                                _ => (
+                                    true,
                                     match lang {
-                                        Language::Ru => format!("Перемещено в Корзину ({fs})."),
-                                        Language::En => format!("Moved to Recycle Bin ({fs})."),
-                                    }
-                                },
-                            ));
+                                        Language::Ru => "Убрано из исходной папки.".to_string(),
+                                        Language::En => "Removed from source folder.".to_string(),
+                                    },
+                                ),
+                            };
+                            toast = Some((ok, msg));
                         }
                         Err(e) => toast = Some((false, e)),
                     },
@@ -1713,8 +1906,14 @@ impl DiskAnalyzerController {
                                     let nid = st.target_node_id;
                                     if removed_primary {
                                         if let Some(ref mut arc) = self.active_snapshot {
-                                            Arc::make_mut(arc).zero_out_subtree(nid);
+                                            Arc::make_mut(arc).apply_node_state(
+                                                nid,
+                                                model::FileNodeState::MovedToRecycleBin,
+                                            );
                                         }
+                                        self.session_recycled_bytes = self
+                                            .session_recycled_bytes
+                                            .saturating_add(rep.cleanup.freed_bytes);
                                         if self.selected_node == Some(nid) {
                                             self.selected_node = None;
                                         }
@@ -1725,12 +1924,12 @@ impl DiskAnalyzerController {
                                         true,
                                         match lang {
                                             Language::Ru => format!(
-                                                "Умное удаление завершено: файлов {}, реестр {}, освобождено {fs}.",
+                                                "Умное удаление завершено: в Корзину {}, реестр {} ({fs}, место освободится после очистки Корзины).",
                                                 rep.cleanup.files_recycled,
                                                 rep.cleanup.reg_deleted
                                             ),
                                             Language::En => format!(
-                                                "Smart Uninstall done: files {}, registry {}, freed {fs}.",
+                                                "Smart Uninstall done: recycled {}, registry {} ({fs}, space frees after emptying Recycle Bin).",
                                                 rep.cleanup.files_recycled,
                                                 rep.cleanup.reg_deleted
                                             ),
@@ -1774,10 +1973,51 @@ impl DiskAnalyzerController {
                 self.is_scanning = false;
                 self.scan_done_rx = None;
                 self.live_snapshot.store(None);
+                self.stop_watcher();
                 match res {
-                    Ok(snap) => {
+                    Ok((snap, profile, usn_baseline)) => {
                         let ptr = Arc::as_ptr(&snap) as usize;
                         self.last_snap_ptr = ptr;
+                        self.last_scan_profile = profile;
+                        let should_watch = snap.is_complete
+                            && !snap.is_cancelled
+                            && snap.scan_engine != ScanEngine::CsvImport
+                            && !snap.target_label.starts_with("MFT: ")
+                            && !snap.root_path.starts_with('[');
+                        if should_watch {
+                            if let Some(baseline) = usn_baseline {
+                                let mut map = HashMap::with_capacity(snap.nodes.len());
+                                for (i, n) in snap.nodes.iter().enumerate() {
+                                    if n.file_index != 0 {
+                                        if !n.is_hardlink_dup() {
+                                            map.insert(n.file_index, i as u32);
+                                        } else {
+                                            map.entry(n.file_index).or_insert(i as u32);
+                                        }
+                                    }
+                                }
+                                self.file_index_map = map;
+                                self.watch_root_path =
+                                    Some(PathBuf::from(format!("{}:\\", baseline.letter)));
+                                let w = watcher::spawn_usn_watcher(baseline, ctx);
+                                self.watch_status = FsWatchStatus::Active {
+                                    engine: w.engine,
+                                    label: w.label.clone(),
+                                };
+                                self.watcher = Some(w);
+                            } else {
+                                let root_dir = PathBuf::from(&snap.root_path);
+                                if root_dir.is_dir() {
+                                    self.watch_root_path = Some(root_dir.clone());
+                                    let w = watcher::spawn_dir_watcher(root_dir, ctx);
+                                    self.watch_status = FsWatchStatus::Active {
+                                        engine: w.engine,
+                                        label: w.label.clone(),
+                                    };
+                                    self.watcher = Some(w);
+                                }
+                            }
+                        }
                         self.active_snapshot = Some(snap);
                         self.last_render_key = None;
                         if self.baseline_snapshot.is_some() {
@@ -1788,10 +2028,315 @@ impl DiskAnalyzerController {
                         }
                     }
                     Err(err) => {
+                        self.last_scan_profile = None;
                         self.scan_error = Some(err.clone());
                         toast = Some((false, err));
                     }
                 }
+            }
+        }
+
+        // 6b. Incremental live filesystem events (USN Journal / ReadDirectoryChangesW).
+        // Baseline `.zst` snapshots are NEVER mutated here — only `active_snapshot` updates.
+        let mut watch_stopped: Option<FsWatchStatus> = None;
+        let mut live_events = Vec::new();
+        if let Some(ref w) = self.watcher {
+            for _ in 0..64 {
+                match w.rx.try_recv() {
+                    Ok(ev) => live_events.push(ev),
+                    Err(_) => break,
+                }
+            }
+        }
+        if !live_events.is_empty() {
+            let mut any_changed = false;
+            let mut refresh_vol_free = false;
+            for ev in live_events {
+                match ev {
+                    LiveFsEvent::Usn(changes) => {
+                        if let Some(ref mut arc) = self.active_snapshot {
+                            let snap = Arc::make_mut(arc);
+                            for ch in changes {
+                                match ch {
+                                    watcher::UsnChange::Created {
+                                        file_index,
+                                        parent_index,
+                                        name,
+                                        is_dir,
+                                    } => {
+                                        if let Some(&pnid) = self.file_index_map.get(&parent_index)
+                                        {
+                                            let full = PathBuf::from(snap.node_path(pnid)).join(&name);
+                                            if let Some((log, phys, mtime)) =
+                                                watcher::query_live_file_stats(&full)
+                                            {
+                                                if let Some(nid) = snap.add_live_child(
+                                                    pnid,
+                                                    &name,
+                                                    is_dir,
+                                                    log,
+                                                    phys,
+                                                    mtime,
+                                                    file_index,
+                                                    color_scheme,
+                                                ) {
+                                                    self.file_index_map.insert(file_index, nid);
+                                                    any_changed = true;
+                                                    refresh_vol_free = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    watcher::UsnChange::Deleted {
+                                        file_index,
+                                        parent_index,
+                                        name,
+                                    } => {
+                                        let target_nid = self
+                                            .file_index_map
+                                            .get(&file_index)
+                                            .copied()
+                                            .or_else(|| {
+                                                self.file_index_map.get(&parent_index).and_then(
+                                                    |&pnid| {
+                                                        snap.node_children(pnid)
+                                                            .iter()
+                                                            .copied()
+                                                            .find(|&cid| {
+                                                                snap.node_name(cid)
+                                                                    .eq_ignore_ascii_case(&name)
+                                                            })
+                                                    },
+                                                )
+                                            });
+                                        if let Some(nid) = target_nid {
+                                            let st = if snap
+                                                .nodes
+                                                .get(nid as usize)
+                                                .is_some_and(|n| n.is_hardlink_dup())
+                                            {
+                                                model::FileNodeState::RemovedFromSource
+                                            } else {
+                                                model::FileNodeState::PermanentlyDeleted
+                                            };
+                                            snap.apply_node_state(nid, st);
+                                            any_changed = true;
+                                            refresh_vol_free = true;
+                                        }
+                                    }
+                                    watcher::UsnChange::Renamed {
+                                        file_index,
+                                        new_name,
+                                    } => {
+                                        if let Some(&nid) = self.file_index_map.get(&file_index) {
+                                            snap.rename_live_node(nid, &new_name, color_scheme);
+                                            any_changed = true;
+                                        }
+                                    }
+                                    watcher::UsnChange::Moved {
+                                        file_index,
+                                        new_parent_index,
+                                        new_name,
+                                    } => {
+                                        if let Some(&nid) = self.file_index_map.get(&file_index) {
+                                            if let Some(&new_pnid) =
+                                                self.file_index_map.get(&new_parent_index)
+                                            {
+                                                if snap.move_live_node(
+                                                    nid,
+                                                    new_pnid,
+                                                    &new_name,
+                                                    color_scheme,
+                                                ) {
+                                                    any_changed = true;
+                                                    refresh_vol_free = true;
+                                                }
+                                            } else if new_name.starts_with("$R")
+                                                && new_name.len() >= 8
+                                            {
+                                                snap.apply_node_state(
+                                                    nid,
+                                                    model::FileNodeState::MovedToRecycleBin,
+                                                );
+                                                any_changed = true;
+                                                refresh_vol_free = true;
+                                            }
+                                        }
+                                    }
+                                    watcher::UsnChange::MovedToRecycleBin { file_index } => {
+                                        if let Some(&nid) = self.file_index_map.get(&file_index) {
+                                            snap.apply_node_state(
+                                                nid,
+                                                model::FileNodeState::MovedToRecycleBin,
+                                            );
+                                            any_changed = true;
+                                            refresh_vol_free = true;
+                                        }
+                                    }
+                                    watcher::UsnChange::SizeChanged { file_index } => {
+                                        if let Some(&nid) = self.file_index_map.get(&file_index) {
+                                            let full = PathBuf::from(snap.node_path(nid));
+                                            if let Some((log, phys, mtime)) =
+                                                watcher::query_live_file_stats(&full)
+                                            {
+                                                snap.update_live_file_size(nid, log, phys, mtime);
+                                                any_changed = true;
+                                                refresh_vol_free = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    LiveFsEvent::Path(changes) => {
+                        let root_opt = self.watch_root_path.clone();
+                        if let (Some(ref mut arc), Some(root_dir)) =
+                            (&mut self.active_snapshot, root_opt)
+                        {
+                            let snap = Arc::make_mut(arc);
+                            let split_rel = |rel: &str| -> (String, String) {
+                                let clean = rel.trim().trim_matches(['\\', '/']);
+                                match clean.rfind(['\\', '/']) {
+                                    Some(i) => (
+                                        clean[..i].to_string(),
+                                        clean[i + 1..].to_string(),
+                                    ),
+                                    None => (String::new(), clean.to_string()),
+                                }
+                            };
+                            for ch in changes {
+                                match ch {
+                                    watcher::PathChange::Created { rel_path } => {
+                                        let (par_rel, name) = split_rel(&rel_path);
+                                        if !name.is_empty() {
+                                            if let Some(pnid) = snap.find_node_by_rel_path(&par_rel)
+                                            {
+                                                let full = root_dir.join(&rel_path);
+                                                if let Some((log, phys, mtime)) =
+                                                    watcher::query_live_file_stats(&full)
+                                                {
+                                                    let is_dir = full.is_dir();
+                                                    if snap
+                                                        .add_live_child(
+                                                            pnid,
+                                                            &name,
+                                                            is_dir,
+                                                            log,
+                                                            phys,
+                                                            mtime,
+                                                            0,
+                                                            color_scheme,
+                                                        )
+                                                        .is_some()
+                                                    {
+                                                        any_changed = true;
+                                                        refresh_vol_free = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    watcher::PathChange::Deleted { rel_path } => {
+                                        if let Some(nid) = snap.find_node_by_rel_path(&rel_path) {
+                                            snap.apply_node_state(
+                                                nid,
+                                                model::FileNodeState::RemovedFromSource,
+                                            );
+                                            any_changed = true;
+                                            refresh_vol_free = true;
+                                        }
+                                    }
+                                    watcher::PathChange::Renamed {
+                                        old_rel_path,
+                                        new_rel_path,
+                                    } => {
+                                        if let Some(nid) = snap.find_node_by_rel_path(&old_rel_path)
+                                        {
+                                            let upper = new_rel_path.to_ascii_uppercase();
+                                            if upper.contains("$RECYCLE.BIN") {
+                                                snap.apply_node_state(
+                                                    nid,
+                                                    model::FileNodeState::MovedToRecycleBin,
+                                                );
+                                                any_changed = true;
+                                                refresh_vol_free = true;
+                                            } else {
+                                                let (new_par_rel, new_name) =
+                                                    split_rel(&new_rel_path);
+                                                if let Some(new_pnid) =
+                                                    snap.find_node_by_rel_path(&new_par_rel)
+                                                {
+                                                    if snap.move_live_node(
+                                                        nid,
+                                                        new_pnid,
+                                                        &new_name,
+                                                        color_scheme,
+                                                    ) {
+                                                        any_changed = true;
+                                                    }
+                                                } else if !new_name.is_empty() {
+                                                    snap.rename_live_node(
+                                                        nid,
+                                                        &new_name,
+                                                        color_scheme,
+                                                    );
+                                                    any_changed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    watcher::PathChange::SizeChanged { rel_path } => {
+                                        if let Some(nid) = snap.find_node_by_rel_path(&rel_path) {
+                                            let full = root_dir.join(&rel_path);
+                                            if let Some((log, phys, mtime)) =
+                                                watcher::query_live_file_stats(&full)
+                                            {
+                                                snap.update_live_file_size(nid, log, phys, mtime);
+                                                any_changed = true;
+                                                refresh_vol_free = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    LiveFsEvent::WatchLost {
+                        reason_ru,
+                        reason_en,
+                    } => {
+                        watch_stopped = Some(FsWatchStatus::Lost {
+                            reason_ru,
+                            reason_en,
+                        });
+                    }
+                    LiveFsEvent::WatchUnavailable {
+                        reason_ru,
+                        reason_en,
+                    } => {
+                        watch_stopped = Some(FsWatchStatus::Unavailable {
+                            reason_ru,
+                            reason_en,
+                        });
+                    }
+                }
+            }
+            if refresh_vol_free {
+                if let Some(ref mut arc) = self.active_snapshot {
+                    if !arc.root_path.starts_with('[') {
+                        if let Some(free) = file_ops::query_volume_free_bytes(&arc.root_path) {
+                            Arc::make_mut(arc).volume_free_bytes = free;
+                        }
+                    }
+                }
+            }
+            if any_changed {
+                self.last_render_key = None;
+            }
+            if let Some(st) = watch_stopped {
+                self.stop_watcher();
+                self.watch_status = st;
             }
         }
 
@@ -1819,6 +2364,106 @@ impl DiskAnalyzerController {
         }
 
         toast
+    }
+
+    pub fn is_local_inspect_busy(&self) -> bool {
+        self.local_inspect_rx.is_some()
+    }
+
+    pub fn open_kb_import_dialog(&mut self, lang: Language) {
+        if self.dialog_open {
+            return;
+        }
+        self.dialog_open = true;
+        let tx = self.dialog_tx.clone();
+        let title = tr(
+            lang,
+            "Выберите пакет базы знаний (.trixkb.zst / .zst)",
+            "Choose knowledge base bundle (.trixkb.zst / .zst)",
+        )
+        .to_string();
+        thread::spawn(move || {
+            let p = dialogs::pick_file(
+                &title,
+                &[("Trix KB bundle (*.zst)", "*.zst"), ("All files (*.*)", "*.*")],
+            );
+            let _ = tx.send(DialogResult::ImportKbOverlay(p));
+        });
+    }
+
+    /// Triggers a single fast 100% offline inspection (SHA-256, PE meta, embedded + .cat signature,
+    /// KB, masquerading checks) when the user selects a different file. Zero idle CPU & zero network.
+    pub fn ensure_local_inspection_for_selected(&mut self, lang: Language, ctx: &egui::Context) {
+        let Some(ref snap) = self.active_snapshot else {
+            self.active_local_inspect = None;
+            self.local_inspect_loading_path = None;
+            self.last_inspected_node = None;
+            return;
+        };
+        let Some(node_id) = self.selected_node else {
+            self.active_local_inspect = None;
+            self.local_inspect_loading_path = None;
+            self.last_inspected_node = None;
+            return;
+        };
+        let snap_ptr = Arc::as_ptr(snap) as usize;
+        if self.last_inspected_node == Some((snap_ptr, node_id)) {
+            return;
+        }
+        self.last_inspected_node = Some((snap_ptr, node_id));
+        let Some(node) = snap.nodes.get(node_id as usize) else {
+            self.active_local_inspect = None;
+            self.local_inspect_loading_path = None;
+            return;
+        };
+        if node.is_dir() {
+            self.local_inspect_cancel.store(true, Ordering::Relaxed);
+            self.local_inspect_rx = None;
+            self.active_local_inspect = None;
+            self.local_inspect_loading_path = None;
+            return;
+        }
+        let path = snap.node_path(node_id);
+        let name = snap.node_name(node_id).to_string();
+        let display_name = if name.is_empty() { path.clone() } else { name };
+        let size_bytes = node.logical_size;
+        let cache_key = (path.to_lowercase(), size_bytes, node.modified_unix);
+
+        if let Some(cached) = self.local_inspect_cache.get(&cache_key) {
+            self.local_inspect_cancel.store(true, Ordering::Relaxed);
+            self.local_inspect_rx = None;
+            self.active_local_inspect = Some(cached.clone());
+            self.local_inspect_loading_path = None;
+            return;
+        }
+
+        self.local_inspect_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.local_inspect_cancel = cancel.clone();
+        self.active_local_inspect = None;
+        self.local_inspect_loading_path = Some(path.clone());
+
+        let (tx, rx) = mpsc::channel();
+        self.local_inspect_rx = Some(rx);
+        let ctx_bg = ctx.clone();
+        thread::Builder::new()
+            .name("trix-local-inspect".into())
+            .spawn(move || {
+                let insp = lookup::inspect_local_file_offline(
+                    display_name,
+                    path,
+                    size_bytes,
+                    false,
+                    lang,
+                    &cancel,
+                );
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send((cache_key, insp));
+                    ctx_bg.request_repaint();
+                }
+            })
+            .expect("spawn local file inspector");
+        ctx.request_repaint();
     }
 
     pub fn drill_down(&mut self, node_id: u32, reduced_motion: bool) {

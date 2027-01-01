@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::tweaks::registry_cleanup::{
-    capture_backup_entries, execute_targets, save_last_backup, RegTarget,
+    capture_backup_entries, execute_targets, save_last_backup_for_operation, RegTarget,
 };
 use crate::uninstaller::inventory::{extract_exe_path, InstalledApp, InstallerKind};
 use crate::uninstaller::traces::{
@@ -21,6 +21,7 @@ pub struct TraceCleanupReport {
     pub skipped: usize,
     pub freed_bytes: u64,
     pub backup_saved: bool,
+    pub backup_error: Option<String>,
 }
 
 fn hidden_cmd(program: &str) -> Command {
@@ -932,6 +933,7 @@ pub fn execute_trace_cleanup(
         skipped: 0,
         freed_bytes: 0,
         backup_saved: false,
+        backup_error: None,
     };
 
     // 1. Collect selected registry targets (skipping children whose parent key is already selected)
@@ -1036,13 +1038,32 @@ pub fn execute_trace_cleanup(
 
     if !reg_targets.is_empty() {
         let entries = capture_backup_entries(&reg_targets);
-        if !entries.is_empty() && save_last_backup(entries).is_ok() {
-            report.backup_saved = true;
+        if entries.is_empty() {
+            report.backup_error = Some(
+                "Не удалось прочитать выбранные записи реестра для бэкапа — удаление отменено."
+                    .to_string(),
+            );
+            report.skipped += reg_targets.len();
+        } else {
+            match save_last_backup_for_operation(
+                entries,
+                "uninstall_traces",
+                "Удаление следов программы",
+            ) {
+                Ok(_) => {
+                    report.backup_saved = true;
+                    let (deleted, freed, skipped) = execute_targets(&reg_targets);
+                    report.reg_deleted = deleted;
+                    report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                    report.skipped += skipped;
+                }
+                Err(err) => {
+                    // Abort registry deletion if backup persistence failed.
+                    report.backup_error = Some(err);
+                    report.skipped += reg_targets.len();
+                }
+            }
         }
-        let (deleted, freed, skipped) = execute_targets(&reg_targets);
-        report.reg_deleted = deleted;
-        report.freed_bytes = report.freed_bytes.saturating_add(freed);
-        report.skipped += skipped;
     }
 
     // 2. Services, Scheduled Tasks, and Filesystem (Recycle Bin -> Reboot Queue)

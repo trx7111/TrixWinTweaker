@@ -23,17 +23,28 @@ use crate::updater::{
     check_latest_release, download_and_install_update, ReleaseInfo, UpdateCheckResult,
     UpdateUiState, CURRENT_VERSION,
 };
+use crate::storage::{
+    cleanup_db_summaries, save_cleanup_db_pack, set_cleanup_db_enabled, CleanupDbKind,
+    CleanupDbSummary, PersistStatus, StoredCleanupDb,
+};
 use crate::tweaks::cleanup::{is_running_as_admin, list_fixed_drives, optimize_drive, DriveInfo};
+use crate::tweaks::process_locks::{snapshot_running_processes, RunningProcesses};
+use crate::tweaks::winapp2_db::{
+    check_db_update, download_and_install_db, import_custom_ini_file, install_staged_db,
+    refresh_external_db_scan, DbUpdateCheck,
+};
 use crate::tweaks::registry_cleanup::{
     apply_registry_tweak_filtered, backup_registry_batch_filtered, kind_for_tweak_id,
     load_backup_summary, restore_last_backup, scan_registry_kind, BackupSummary, RegTarget,
+    RestoreReport,
 };
 use crate::tweaks::shortcuts::{
     apply_broken_shortcuts_filtered, scan_broken_shortcuts, BrokenShortcut, BROKEN_SHORTCUTS_ID,
 };
 use crate::tweaks::{
-    all_tweaks, missing_dependencies, ApplyReport, CleanupPreset, CleanupSection, InspectItem,
-    RiskLevel, Tweak, TweakCategory, TweakMetadata, TweakStatus,
+    all_tweaks, missing_dependencies, should_select_for_preset, status_has_actionable_targets,
+    ApplyReport, CleanupOpGroup, CleanupPreset, CleanupSection, InspectItem, RiskLevel, Tweak,
+    TweakCategory, TweakMetadata, TweakStatus,
 };
 use crate::ui::uninstaller_tab::{AppSortCol, AppViewMode, TracesModalState};
 use crate::uninstaller::{
@@ -49,6 +60,8 @@ pub struct HoverInfo {
     pub description: String,
     pub warning: Option<String>,
     pub risk: RiskLevel,
+    pub deletion_safety: Option<crate::disk_analyzer::DeletionSafety>,
+    pub cyber_verdict: Option<crate::disk_analyzer::CyberVerdict>,
     pub detail: Option<String>,
 }
 
@@ -209,6 +222,68 @@ fn format_apply_summary(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResponsiveMetrics {
+    pub sidebar_w: f32,
+    pub sidebar_pad_x: i8,
+    pub sidebar_pad_y: i8,
+    pub content_pad_x: i8,
+    pub content_pad_y: i8,
+    #[allow(dead_code)]
+    pub compact: bool,
+}
+
+/// Computes adaptive sidebar width, panel paddings, and compact-mode flag for any logical viewport.
+pub fn compute_responsive_metrics(viewport_w: f32, viewport_h: f32) -> ResponsiveMetrics {
+    let w = viewport_w.max(320.0);
+    let h = viewport_h.max(240.0);
+    let sidebar_w = if w < 780.0 {
+        (w * 0.25).clamp(174.0, 206.0)
+    } else {
+        (w * 0.235).clamp(200.0, 266.0)
+    };
+    let sidebar_pad_x = if sidebar_w < 196.0 { 10 } else { 15 };
+    let sidebar_pad_y = if h < 580.0 { 12 } else { 16 };
+    let content_pad_x = if w < 840.0 {
+        14
+    } else if w < 1080.0 {
+        20
+    } else {
+        26
+    };
+    let content_pad_y = if h < 580.0 {
+        12
+    } else if h < 700.0 {
+        16
+    } else {
+        20
+    };
+    let compact = w < 900.0 || h < 600.0;
+    ResponsiveMetrics {
+        sidebar_w,
+        sidebar_pad_x,
+        sidebar_pad_y,
+        content_pad_x,
+        content_pad_y,
+        compact,
+    }
+}
+
+/// Clamps preferred modal size strictly inside the visible viewport with a 12pt margin on each side.
+pub fn fit_modal_size(
+    screen: Rect,
+    pref_w: f32,
+    pref_h: f32,
+    min_w: f32,
+    min_h: f32,
+) -> (f32, f32) {
+    let max_w = (screen.width() - 24.0).max(240.0);
+    let max_h = (screen.height() - 24.0).max(180.0);
+    let w = pref_w.min(max_w).max(min_w.min(max_w));
+    let h = pref_h.min(max_h).max(min_h.min(max_h));
+    (w, h)
+}
+
 pub fn layout_single_line_ellipsis(
     painter: &egui::Painter,
     text: &str,
@@ -350,6 +425,16 @@ pub enum WorkerEvent {
         items: Vec<InspectItem>,
     },
     DrivesScanned(Vec<DriveInfo>),
+    RunningProcessesScanned(RunningProcesses),
+    CleanupDbOpFinished {
+        kind: CleanupDbKind,
+        summaries: Vec<CleanupDbSummary>,
+        result: Result<String, String>,
+    },
+    CleanupDbCheckFinished {
+        kind: CleanupDbKind,
+        result: Result<DbUpdateCheck, String>,
+    },
     BackupUpdated(Option<BackupSummary>),
     ScanProgress(ScanProgress),
     ScanFinished,
@@ -363,7 +448,7 @@ pub enum WorkerEvent {
         tweak_name: &'static str,
         result: Result<ApplyReport, String>,
     },
-    RestoreBackupFinished(Result<usize, String>),
+    RestoreBackupFinished(Result<RestoreReport, String>),
     AppsLoaded(Vec<InstalledApp>),
     AppIconsBatch(Vec<(String, u32, u32, Vec<u8>)>),
     AppTracesLoaded {
@@ -409,15 +494,211 @@ pub struct DependencyPrompt {
     pub single_target: Option<&'static str>,
 }
 
-pub struct DangerPrompt {
-    pub names: Vec<&'static str>,
+#[derive(Debug, Default, Clone)]
+pub struct CleanupGroupPreview {
+    pub categories: usize,
+    pub objects: usize,
+    pub bytes: u64,
+    pub names: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CleanupPreviewSummary {
+    pub total_categories: usize,
+    pub total_objects: usize,
+    pub estimated_bytes: u64,
+    pub temp_and_cache: CleanupGroupPreview,
+    pub system_maintenance: CleanupGroupPreview,
+    pub registry: CleanupGroupPreview,
+    pub irreversible_names: Vec<String>,
+    pub has_registry_items: bool,
+    pub backup_status_text: String,
+    pub consequences: Vec<(RiskLevel, String)>,
+    pub has_danger: bool,
+}
+
+pub struct CleanupPreviewPrompt {
+    pub summary: CleanupPreviewSummary,
     pub single_target: Option<&'static str>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_cleanup_preview(
+    lang: Language,
+    ids: &[&'static str],
+    meta_cache: &HashMap<&'static str, TweakMetadata>,
+    statuses: &HashMap<&'static str, TweakStatus>,
+    reg_targets_cache: &HashMap<&'static str, Vec<RegTarget>>,
+    excluded_reg_keys: &HashSet<String>,
+    broken_shortcuts_cache: &[BrokenShortcut],
+    excluded_shortcut_keys: &HashSet<String>,
+    inspect_items_cache: &HashMap<&'static str, Vec<InspectItem>>,
+    excluded_file_keys: &HashSet<String>,
+    drives_to_optimize: &[char],
+    backend: crate::storage::StorageBackend,
+) -> CleanupPreviewSummary {
+    let mut temp_and_cache = CleanupGroupPreview::default();
+    let mut system_maintenance = CleanupGroupPreview::default();
+    let mut registry = CleanupGroupPreview::default();
+    let mut irreversible_names = Vec::new();
+    let mut consequences = Vec::new();
+    let mut has_danger = false;
+    let mut has_registry_items = false;
+
+    for &id in ids {
+        let Some(meta) = meta_cache.get(id) else {
+            continue;
+        };
+        let localized = meta.localized_name(lang).to_string();
+        let (obj_count, est_bytes) = match statuses.get(id) {
+            Some(TweakStatus::RegistryCleanable { count, bytes, .. }) => {
+                if let Some(targets) = reg_targets_cache.get(id) {
+                    let filtered: Vec<&RegTarget> = targets
+                        .iter()
+                        .filter(|t| !excluded_reg_keys.contains(&t.unique_key()))
+                        .collect();
+                    (
+                        filtered.len(),
+                        filtered.iter().map(|t| t.est_bytes()).sum(),
+                    )
+                } else {
+                    (*count, *bytes)
+                }
+            }
+            Some(TweakStatus::ShortcutsCleanable { count, bytes, .. }) => {
+                if id == BROKEN_SHORTCUTS_ID && !broken_shortcuts_cache.is_empty() {
+                    let filtered: Vec<&BrokenShortcut> = broken_shortcuts_cache
+                        .iter()
+                        .filter(|s| !excluded_shortcut_keys.contains(&s.unique_key()))
+                        .collect();
+                    (filtered.len(), filtered.iter().map(|s| s.bytes).sum())
+                } else {
+                    (*count, *bytes)
+                }
+            }
+            Some(TweakStatus::Cleanable { files, bytes }) => {
+                if let Some(items) = inspect_items_cache.get(id) {
+                    let filtered: Vec<&InspectItem> = items
+                        .iter()
+                        .filter(|it| !it.toggleable || !excluded_file_keys.contains(&it.key))
+                        .collect();
+                    (filtered.len(), filtered.iter().map(|it| it.bytes).sum())
+                } else {
+                    (*files, *bytes)
+                }
+            }
+            Some(TweakStatus::SystemAction(_)) | Some(TweakStatus::NotApplied) => (1, 0),
+            _ => (0, 0),
+        };
+
+        let grp = match meta.op_group() {
+            CleanupOpGroup::TempAndCache => &mut temp_and_cache,
+            CleanupOpGroup::SystemMaintenance => &mut system_maintenance,
+            CleanupOpGroup::Registry => {
+                has_registry_items = true;
+                &mut registry
+            }
+        };
+        grp.categories += 1;
+        grp.objects = grp.objects.saturating_add(obj_count);
+        grp.bytes = grp.bytes.saturating_add(est_bytes);
+        grp.names.push(localized.clone());
+
+        if !meta.reversible {
+            irreversible_names.push(localized.clone());
+        }
+        if meta.risk == RiskLevel::Danger {
+            has_danger = true;
+        }
+        if matches!(meta.risk, RiskLevel::Caution | RiskLevel::Danger) {
+            if let Some(warn) = meta.localized_warning(lang) {
+                consequences.push((meta.risk, format!("{localized}: {warn}")));
+            } else if meta.risk == RiskLevel::Danger {
+                consequences.push((
+                    meta.risk,
+                    format!(
+                        "{localized}: {}",
+                        tr(lang, "действие высокого риска.", "high-risk action.")
+                    ),
+                ));
+            }
+        }
+    }
+
+    if !drives_to_optimize.is_empty() {
+        system_maintenance.categories += drives_to_optimize.len();
+        system_maintenance.objects += drives_to_optimize.len();
+        for &d in drives_to_optimize {
+            system_maintenance.names.push(match lang {
+                Language::Ru => format!("Оптимизация диска {d}:"),
+                Language::En => format!("Optimize drive {d}:"),
+            });
+        }
+    }
+
+    let backup_status_text = if has_registry_items {
+        match backend {
+            crate::storage::StorageBackend::EmbeddedExeStream => tr(
+                lang,
+                "Перед изменением реестра автоматически сохранится встроенный бэкап (откат в 1 клик).",
+                "A built-in registry backup will be saved automatically before modification (1-click rollback).",
+            )
+            .to_string(),
+            crate::storage::StorageBackend::MemoryOnly => tr(
+                lang,
+                "Внимание: диск без потоков NTFS — бэкап реестра сохранится только в ОЗУ до закрытия программы.",
+                "Warning: volume lacks NTFS streams — the registry backup stays in RAM only until exit.",
+            )
+            .to_string(),
+        }
+    } else {
+        tr(
+            lang,
+            "Для временных файлов и кэшей резервная копия не создаётся — удаление безвозвратно.",
+            "No backup is created for temporary files and caches — deletion is permanent.",
+        )
+        .to_string()
+    };
+
+    let total_categories =
+        temp_and_cache.categories + system_maintenance.categories + registry.categories;
+    let total_objects = temp_and_cache.objects + system_maintenance.objects + registry.objects;
+    let estimated_bytes = temp_and_cache
+        .bytes
+        .saturating_add(system_maintenance.bytes)
+        .saturating_add(registry.bytes);
+
+    CleanupPreviewSummary {
+        total_categories,
+        total_objects,
+        estimated_bytes,
+        temp_and_cache,
+        system_maintenance,
+        registry,
+        irreversible_names,
+        has_registry_items,
+        backup_status_text,
+        consequences,
+        has_danger,
+    }
 }
 
 pub struct PostUninstallTracesPrompt {
     pub app: InstalledApp,
     pub report: AppTracesReport,
     pub queue_step: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DbUpdateUiState {
+    Unknown,
+    UpToDate,
+    Available {
+        remote_date: String,
+        remote_entries: usize,
+        staged_pack: StoredCleanupDb,
+    },
+    Error(String),
 }
 
 pub struct TrixApp {
@@ -438,8 +719,16 @@ pub struct TrixApp {
     pub system_card_open: bool,
     pub internet_card_open: bool,
     pub apps_card_open: bool,
+    pub big_savers_card_open: bool,
     pub registry_card_open: bool,
     pub disk_card_open: bool,
+    pub running_processes: RunningProcesses,
+    pub show_cleanup_dbs_modal: bool,
+    pub cleanup_db_summaries: Vec<CleanupDbSummary>,
+    pub cleanup_db_busy: HashSet<CleanupDbKind>,
+    pub cleanup_db_checking: HashSet<CleanupDbKind>,
+    pub cleanup_db_update_states: HashMap<CleanupDbKind, DbUpdateUiState>,
+    pub cleanup_dbs_dirty: bool,
     pub active_cleanup_preset: Option<CleanupPreset>,
     pub reg_backup: Option<BackupSummary>,
     pub reg_targets_cache: HashMap<&'static str, Vec<RegTarget>>,
@@ -495,10 +784,13 @@ pub struct TrixApp {
     pub status_toast: Option<StatusToast>,
     pub toast_anchor_top: f32,
     pub last_sidebar_w: f32,
+    pub user_sidebar_width: Option<f32>,
+    last_pixels_per_point: f32,
     pub pending_dependency_modal: Option<DependencyPrompt>,
-    pub pending_danger_modal: Option<DangerPrompt>,
+    pub pending_cleanup_preview: Option<CleanupPreviewPrompt>,
     pub pending_exit_modal: bool,
     allow_close: bool,
+    startup_confirmed: bool,
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
 }
@@ -532,6 +824,7 @@ impl TrixApp {
         }
         let is_admin = is_running_as_admin();
         let reg_backup = load_backup_summary();
+        let cleanup_db_summaries = cleanup_db_summaries();
 
         let mut app = Self {
             applied_visual_key: Some((config.theme, config.accent)),
@@ -551,8 +844,16 @@ impl TrixApp {
             system_card_open: true,
             internet_card_open: true,
             apps_card_open: true,
+            big_savers_card_open: true,
             registry_card_open: true,
             disk_card_open: true,
+            running_processes: RunningProcesses::default(),
+            show_cleanup_dbs_modal: false,
+            cleanup_db_summaries,
+            cleanup_db_busy: HashSet::new(),
+            cleanup_db_checking: HashSet::new(),
+            cleanup_db_update_states: HashMap::new(),
+            cleanup_dbs_dirty: false,
             active_cleanup_preset: Some(CleanupPreset::Safe),
             reg_backup,
             reg_targets_cache: HashMap::new(),
@@ -608,10 +909,13 @@ impl TrixApp {
             status_toast: None,
             toast_anchor_top: 0.0,
             last_sidebar_w: 260.0,
+            user_sidebar_width: None,
+            last_pixels_per_point: 0.0,
             pending_dependency_modal: None,
-            pending_danger_modal: None,
+            pending_cleanup_preview: None,
             pending_exit_modal: false,
             allow_close: false,
+            startup_confirmed: false,
             tx,
             rx,
         };
@@ -736,9 +1040,17 @@ impl TrixApp {
         let tx = self.tx.clone();
         let ctx_bg = ctx.clone();
         thread::spawn(move || {
+            let procs = snapshot_running_processes();
+            let _ = tx.send(WorkerEvent::RunningProcessesScanned(procs));
             let drives = list_fixed_drives();
             let _ = tx.send(WorkerEvent::DrivesScanned(drives));
+            let _ = tx.send(WorkerEvent::ScanProgress(ScanProgress {
+                completed: 0,
+                total,
+                current_label: tr(lang, "База Winapp2...", "Winapp2 DB...").to_string(),
+            }));
             ctx_bg.request_repaint();
+            refresh_external_db_scan();
             let mut completed: usize = 0;
             for tweak in tweaks {
                 let meta = tweak.meta();
@@ -793,19 +1105,50 @@ impl TrixApp {
         });
     }
 
-    fn danger_names_for_ids(&self, ids: &HashSet<&'static str>) -> Vec<&'static str> {
-        let lang = self.config.language;
-        self.tweak_order
-            .iter()
-            .filter_map(|&id| {
-                let m = self.meta_cache.get(id)?;
-                if m.risk == RiskLevel::Danger && ids.contains(id) {
-                    Some(m.localized_name(lang))
-                } else {
-                    None
+    fn build_preview_for_target(&self, single_target: Option<&'static str>) -> CleanupPreviewSummary {
+        let ids: Vec<&'static str> = if let Some(target_id) = single_target {
+            let mut set = HashSet::new();
+            set.insert(target_id);
+            if let Some(m) = self.meta_cache.get(target_id) {
+                for &req in m.requires {
+                    if !matches!(self.statuses.get(req), Some(TweakStatus::Applied)) {
+                        set.insert(req);
+                    }
                 }
-            })
-            .collect()
+            }
+            self.tweak_order
+                .iter()
+                .copied()
+                .filter(|id| set.contains(id))
+                .collect()
+        } else {
+            self.tweak_order
+                .iter()
+                .copied()
+                .filter(|id| self.selected.contains(id))
+                .collect()
+        };
+        let mut drives: Vec<char> = if single_target.is_some() {
+            Vec::new()
+        } else {
+            self.selected_drives.iter().copied().collect()
+        };
+        drives.sort_unstable();
+
+        build_cleanup_preview(
+            self.config.language,
+            &ids,
+            &self.meta_cache,
+            &self.statuses,
+            &self.reg_targets_cache,
+            &self.excluded_reg_keys,
+            &self.broken_shortcuts_cache,
+            &self.excluded_shortcut_keys,
+            &self.inspect_items_cache,
+            &self.excluded_file_keys,
+            &drives,
+            crate::storage::storage_backend(),
+        )
     }
 
     pub fn cleanup_preset_bytes(&self, preset: CleanupPreset) -> u64 {
@@ -816,20 +1159,18 @@ impl TrixApp {
             };
             if meta.category != TweakCategory::Cleanup
                 || meta.section == CleanupSection::DiskOptimization
+                || meta.section == CleanupSection::BigSavers
             {
                 continue;
             }
-            let qualifies = match preset {
-                CleanupPreset::Safe => meta.min_preset == CleanupPreset::Safe,
-                CleanupPreset::Standard => {
-                    matches!(meta.min_preset, CleanupPreset::Safe | CleanupPreset::Standard)
-                }
-                CleanupPreset::Aggressive => true,
-            };
-            if !qualifies {
+            if !preset.includes(meta.recommended_preset) {
                 continue;
             }
-            match self.statuses.get(id) {
+            let status = self.statuses.get(id);
+            if !status_has_actionable_targets(status) {
+                continue;
+            }
+            match status {
                 Some(TweakStatus::Cleanable { bytes, .. })
                 | Some(TweakStatus::ShortcutsCleanable { bytes, .. })
                 | Some(TweakStatus::RegistryCleanable { bytes, .. }) => {
@@ -847,58 +1188,14 @@ impl TrixApp {
             let Some(meta) = self.meta_cache.get(id) else {
                 continue;
             };
-            if meta.category != TweakCategory::Cleanup
-                || meta.section == CleanupSection::DiskOptimization
-            {
-                continue;
-            }
-            let status = self.statuses.get(id);
-            if matches!(status, Some(TweakStatus::Unavailable(_))) {
-                continue;
-            }
-            if meta.hide_when_unavailable && status.is_none() {
-                continue;
-            }
-
-            let select = match preset {
-                CleanupPreset::Safe => {
-                    meta.min_preset == CleanupPreset::Safe
-                        && matches!(
-                            status,
-                            Some(TweakStatus::Cleanable { bytes, .. }) if *bytes > 0
-                        )
-                        || (meta.min_preset == CleanupPreset::Safe
-                            && matches!(
-                                status,
-                                Some(TweakStatus::ShortcutsCleanable { count, .. })
-                                    | Some(TweakStatus::RegistryCleanable { count, .. })
-                                    if *count > 0
-                            ))
-                        || (meta.min_preset == CleanupPreset::Safe
-                            && matches!(status, Some(TweakStatus::SystemAction("DNS"))))
-                }
-                CleanupPreset::Standard => {
-                    matches!(meta.min_preset, CleanupPreset::Safe | CleanupPreset::Standard)
-                        && (matches!(
-                            status,
-                            Some(TweakStatus::Cleanable { bytes, .. }) if *bytes > 0
-                        ) || matches!(
-                            status,
-                            Some(TweakStatus::ShortcutsCleanable { count, .. })
-                                | Some(TweakStatus::RegistryCleanable { count, .. })
-                                if *count > 0
-                        ) || matches!(status, Some(TweakStatus::SystemAction("DNS"))))
-                }
-                CleanupPreset::Aggressive => true,
-            };
-            if select {
+            if should_select_for_preset(meta, self.statuses.get(id), preset) {
                 self.selected.insert(id);
             }
         }
         self.active_cleanup_preset = Some(preset);
     }
 
-    pub fn request_apply_selected(&mut self, ctx: &egui::Context) {
+    pub fn request_apply_selected(&mut self, _ctx: &egui::Context) {
         if self.is_applying || (self.selected.is_empty() && self.selected_drives.is_empty()) {
             return;
         }
@@ -915,18 +1212,13 @@ impl TrixApp {
             });
             return;
         }
-        let danger_items = self.danger_names_for_ids(&self.selected);
-        if !danger_items.is_empty() {
-            self.pending_danger_modal = Some(DangerPrompt {
-                names: danger_items,
-                single_target: None,
-            });
-            return;
-        }
-        self.start_apply_batch(None, ctx);
+        self.pending_cleanup_preview = Some(CleanupPreviewPrompt {
+            summary: self.build_preview_for_target(None),
+            single_target: None,
+        });
     }
 
-    pub fn request_apply_single(&mut self, id: &'static str, ctx: &egui::Context) {
+    pub fn request_apply_single(&mut self, id: &'static str, _ctx: &egui::Context) {
         if self.is_applying {
             return;
         }
@@ -941,15 +1233,10 @@ impl TrixApp {
             });
             return;
         }
-        let danger_items = self.danger_names_for_ids(&set);
-        if !danger_items.is_empty() {
-            self.pending_danger_modal = Some(DangerPrompt {
-                names: danger_items,
-                single_target: Some(id),
-            });
-            return;
-        }
-        self.start_apply_batch(Some(id), ctx);
+        self.pending_cleanup_preview = Some(CleanupPreviewPrompt {
+            summary: self.build_preview_for_target(Some(id)),
+            single_target: Some(id),
+        });
     }
 
     fn start_apply_batch(&mut self, single_target: Option<&'static str>, ctx: &egui::Context) {
@@ -1215,6 +1502,203 @@ impl TrixApp {
             message,
             shown_at: std::time::Instant::now(),
         });
+    }
+
+    pub fn start_download_cleanup_db(&mut self, kind: CleanupDbKind, ctx: &egui::Context) {
+        if !self.cleanup_db_busy.insert(kind) {
+            return;
+        }
+        let lang = self.config.language;
+        let tx = self.tx.clone();
+        let ctx_bg = ctx.clone();
+        ctx.request_repaint();
+        thread::spawn(move || {
+            let res = download_and_install_db(kind).map(|(sum, persist)| {
+                let name = match kind {
+                    CleanupDbKind::Winapp2 => "Winapp2",
+                    CleanupDbKind::Winapp2Extreme => "Winapp3",
+                    CleanupDbKind::Winsys2 => "Winsys2",
+                    CleanupDbKind::CustomIni => "Custom .ini",
+                };
+                let suffix = match (persist, lang) {
+                    (PersistStatus::SavedToNtfsStream, Language::Ru) => "",
+                    (PersistStatus::SavedToNtfsStream, Language::En) => "",
+                    (PersistStatus::MemoryOnlyNonNtfs, Language::Ru) => {
+                        " (только в ОЗУ: диск без NTFS)"
+                    }
+                    (PersistStatus::MemoryOnlyNonNtfs, Language::En) => {
+                        " (RAM-only: non-NTFS volume)"
+                    }
+                };
+                match lang {
+                    Language::Ru => {
+                        format!("База {name} загружена: {} правил{suffix}.", sum.entry_count)
+                    }
+                    Language::En => {
+                        format!("{name} downloaded: {} rules{suffix}.", sum.entry_count)
+                    }
+                }
+            });
+            let summaries = cleanup_db_summaries();
+            let _ = tx.send(WorkerEvent::CleanupDbOpFinished {
+                kind,
+                summaries,
+                result: res,
+            });
+            ctx_bg.request_repaint();
+        });
+    }
+
+    pub fn start_import_custom_cleanup_ini(&mut self, ctx: &egui::Context) {
+        if !self.cleanup_db_busy.insert(CleanupDbKind::CustomIni) {
+            return;
+        }
+        let lang = self.config.language;
+        let tx = self.tx.clone();
+        let ctx_bg = ctx.clone();
+        ctx.request_repaint();
+        thread::spawn(move || {
+            let title = tr(
+                lang,
+                "Выберите файл пользовательских правил (.ini)",
+                "Select custom Winapp2-format rules file (.ini)",
+            );
+            let picked = crate::disk_analyzer::dialogs::pick_file(
+                title,
+                &[("INI rules (*.ini)", "*.ini"), ("All files (*.*)", "*.*")],
+            );
+            let res = match picked {
+                Some(path) => import_custom_ini_file(&path).map(|(sum, _)| match lang {
+                    Language::Ru => format!(
+                        "Импортировано {} правил из «{}».",
+                        sum.entry_count, sum.source_label
+                    ),
+                    Language::En => format!(
+                        "Imported {} rules from '{}'.",
+                        sum.entry_count, sum.source_label
+                    ),
+                }),
+                None => Ok(String::new()),
+            };
+            let summaries = cleanup_db_summaries();
+            let _ = tx.send(WorkerEvent::CleanupDbOpFinished {
+                kind: CleanupDbKind::CustomIni,
+                summaries,
+                result: res,
+            });
+            ctx_bg.request_repaint();
+        });
+    }
+
+    pub fn toggle_cleanup_db(&mut self, kind: CleanupDbKind, enabled: bool) {
+        if let Err(err) = set_cleanup_db_enabled(kind, enabled) {
+            self.push_toast(false, err);
+        } else {
+            self.cleanup_db_summaries = cleanup_db_summaries();
+            self.cleanup_dbs_dirty = true;
+        }
+    }
+
+    pub fn remove_cleanup_db(&mut self, kind: CleanupDbKind) {
+        if let Err(err) = save_cleanup_db_pack(kind, None) {
+            self.push_toast(false, err);
+        } else {
+            self.cleanup_db_summaries = cleanup_db_summaries();
+            self.cleanup_db_update_states.remove(&kind);
+            self.cleanup_dbs_dirty = true;
+            let lang = self.config.language;
+            let msg = if kind == CleanupDbKind::Winapp2 {
+                tr(
+                    lang,
+                    "Возвращена встроенная база Winapp2.",
+                    "Reverted to bundled Winapp2 database.",
+                )
+            } else {
+                tr(
+                    lang,
+                    "База удалена из встроенного хранилища.",
+                    "Database removed from embedded storage.",
+                )
+            };
+            self.push_toast(true, msg.to_string());
+        }
+    }
+
+    pub fn start_check_cleanup_db(&mut self, kind: CleanupDbKind, ctx: &egui::Context) {
+        if kind == CleanupDbKind::CustomIni
+            || self.cleanup_db_busy.contains(&kind)
+            || !self.cleanup_db_checking.insert(kind)
+        {
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx_bg = ctx.clone();
+        ctx.request_repaint();
+        thread::spawn(move || {
+            let result = check_db_update(kind);
+            let _ = tx.send(WorkerEvent::CleanupDbCheckFinished { kind, result });
+            ctx_bg.request_repaint();
+        });
+    }
+
+    pub fn start_check_all_cleanup_dbs(&mut self, ctx: &egui::Context) {
+        let kinds: Vec<CleanupDbKind> = self
+            .cleanup_db_summaries
+            .iter()
+            .filter(|s| s.installed && s.kind != CleanupDbKind::CustomIni)
+            .map(|s| s.kind)
+            .collect();
+        for kind in kinds {
+            self.start_check_cleanup_db(kind, ctx);
+        }
+    }
+
+    pub fn install_staged_cleanup_db(&mut self, kind: CleanupDbKind) {
+        let staged = match self.cleanup_db_update_states.get(&kind) {
+            Some(DbUpdateUiState::Available { staged_pack, .. }) => Some(staged_pack.clone()),
+            _ => None,
+        };
+        let Some(pack) = staged else {
+            return;
+        };
+        let lang = self.config.language;
+        match install_staged_db(kind, pack) {
+            Ok((sum, persist)) => {
+                self.cleanup_db_summaries = cleanup_db_summaries();
+                self.cleanup_db_update_states
+                    .insert(kind, DbUpdateUiState::UpToDate);
+                self.cleanup_dbs_dirty = true;
+                let name = match kind {
+                    CleanupDbKind::Winapp2 => "Winapp2",
+                    CleanupDbKind::Winapp2Extreme => "Winapp3",
+                    CleanupDbKind::Winsys2 => "Winsys2",
+                    CleanupDbKind::CustomIni => "Custom .ini",
+                };
+                let suffix = match (persist, lang) {
+                    (PersistStatus::SavedToNtfsStream, _) => "",
+                    (PersistStatus::MemoryOnlyNonNtfs, Language::Ru) => {
+                        " (только в ОЗУ: диск без NTFS)"
+                    }
+                    (PersistStatus::MemoryOnlyNonNtfs, Language::En) => {
+                        " (RAM-only: non-NTFS volume)"
+                    }
+                };
+                self.push_toast(
+                    true,
+                    match lang {
+                        Language::Ru => format!(
+                            "База {name} обновлена: {} записей ({}){suffix}.",
+                            sum.entry_count, sum.updated_at
+                        ),
+                        Language::En => format!(
+                            "{name} updated: {} entries ({}){suffix}.",
+                            sum.entry_count, sum.updated_at
+                        ),
+                    },
+                );
+            }
+            Err(err) => self.push_toast(false, err),
+        }
     }
 
     pub fn start_load_apps(&mut self, ctx: &egui::Context) {
@@ -1753,9 +2237,7 @@ impl TrixApp {
 
         thread::spawn(move || {
             let res = restore_last_backup();
-            if res.is_ok() {
-                let _ = tx.send(WorkerEvent::BackupUpdated(None));
-            }
+            let _ = tx.send(WorkerEvent::BackupUpdated(load_backup_summary()));
             for tw in reg_tweaks {
                 let meta = tw.meta();
                 if let Some(kind) = kind_for_tweak_id(meta.id) {
@@ -1855,6 +2337,53 @@ impl TrixApp {
                     self.selected_drives.retain(|l| valid.contains(l));
                     self.drives = drives;
                 }
+                WorkerEvent::RunningProcessesScanned(procs) => {
+                    self.running_processes = procs;
+                }
+                WorkerEvent::CleanupDbOpFinished {
+                    kind,
+                    summaries,
+                    result,
+                } => {
+                    self.cleanup_db_busy.remove(&kind);
+                    self.cleanup_db_summaries = summaries;
+                    match result {
+                        Ok(msg) if !msg.is_empty() => {
+                            self.cleanup_db_update_states
+                                .insert(kind, DbUpdateUiState::UpToDate);
+                            self.cleanup_dbs_dirty = true;
+                            self.push_toast(true, msg);
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            self.push_toast(false, err);
+                        }
+                    }
+                }
+                WorkerEvent::CleanupDbCheckFinished { kind, result } => {
+                    self.cleanup_db_checking.remove(&kind);
+                    match result {
+                        Ok(info) => {
+                            if info.up_to_date {
+                                self.cleanup_db_update_states
+                                    .insert(kind, DbUpdateUiState::UpToDate);
+                            } else if let Some(staged_pack) = info.staged_pack {
+                                self.cleanup_db_update_states.insert(
+                                    kind,
+                                    DbUpdateUiState::Available {
+                                        remote_date: info.remote_date,
+                                        remote_entries: info.remote_entries,
+                                        staged_pack,
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            self.cleanup_db_update_states
+                                .insert(kind, DbUpdateUiState::Error(err));
+                        }
+                    }
+                }
                 WorkerEvent::BackupUpdated(summary) => {
                     self.reg_backup = summary;
                 }
@@ -1921,16 +2450,9 @@ impl TrixApp {
                     self.apply_progress = None;
                     self.pending_exit_modal = false;
                     match result {
-                        Ok(count) => {
-                            let msg = match lang {
-                                Language::Ru => {
-                                    format!("Успешно! Восстановлено записей реестра: {count}.")
-                                }
-                                Language::En => {
-                                    format!("Success! Restored {count} registry entries.")
-                                }
-                            };
-                            self.push_toast(true, msg);
+                        Ok(report) => {
+                            let ok = report.is_complete_success();
+                            self.push_toast(ok, report.format_summary(lang));
                         }
                         Err(err) => {
                             self.push_toast(false, err);
@@ -2117,14 +2639,25 @@ impl TrixApp {
                             )),
                         }
                     }
-                    if report.backup_saved {
+                    let mut toast_ok = true;
+                    if let Some(ref berr) = report.backup_error {
+                        toast_ok = false;
+                        msg.push_str(&format!(
+                            " {} {berr}",
+                            tr(
+                                lang,
+                                "Очистка реестра отменена (ошибка бэкапа):",
+                                "Registry cleanup aborted (backup error):"
+                            )
+                        ));
+                    } else if report.backup_saved {
                         msg.push_str(tr(
                             lang,
                             " Бэкап реестра сохранён.",
                             " Registry backup saved.",
                         ));
                     }
-                    self.push_toast(true, msg);
+                    self.push_toast(toast_ok, msg);
                     self.app_traces_cache.clear();
                     if self.uninstall_queue_total > 0 {
                         self.uninstall_queue_removed_any = true;
@@ -2186,18 +2719,30 @@ impl TrixApp {
             self.selected.len() + self.selected_drives.len()
         };
 
-        let sidebar_w = (ctx.screen_rect().width() * 0.25).clamp(220.0, 276.0);
-        self.last_sidebar_w = sidebar_w;
-        egui::SidePanel::left("sidebar")
-            .exact_width(sidebar_w)
+        let screen = ctx.screen_rect();
+        let metrics = compute_responsive_metrics(screen.width(), screen.height());
+        let min_sidebar_w = 185.0_f32.min(metrics.sidebar_w);
+        let max_sidebar_w = (screen.width() * 0.42)
+            .max(240.0)
+            .min((screen.width() - 320.0).max(min_sidebar_w));
+        let target_sidebar_w = self
+            .user_sidebar_width
+            .unwrap_or(metrics.sidebar_w)
+            .clamp(min_sidebar_w, max_sidebar_w);
+        let panel_resp = egui::SidePanel::left("sidebar")
+            .exact_width(target_sidebar_w)
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(palette.bg_sidebar)
-                    .inner_margin(Margin::symmetric(16, 18))
+                    .inner_margin(Margin::symmetric(metrics.sidebar_pad_x, metrics.sidebar_pad_y))
                     .stroke(Stroke::new(1.0_f32, palette.border_subtle)),
             )
             .show(ctx, |ui| {
+                ui.set_clip_rect(ui.max_rect());
+                let panel_inner_w = ui.available_width().max(140.0);
+                ui.set_max_width(panel_inner_w);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 // Header: Glossy App Logo + Title + inline Version + Gear Settings icon button
                 let (hdr_rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 32.0),
@@ -2221,32 +2766,50 @@ impl TrixApp {
                         palette,
                     );
                 }
-                let title_galley = ui.painter().layout_no_wrap(
-                    "TrixWinTweaker".to_owned(),
+                // Gear settings button on top-right of sidebar
+                let gear_rect = Rect::from_min_size(
+                    egui::pos2(hdr_rect.right() - 28.0, hdr_rect.center().y - 14.0),
+                    egui::vec2(28.0, 28.0),
+                );
+                let full_title = "TrixWinTweaker";
+                let title_max_w = (gear_rect.left() - hdr_rect.left() - 38.0).max(40.0);
+                let raw_title_w = ui
+                    .painter()
+                    .layout_no_wrap(full_title.to_owned(), font_bold(15.0), palette.text_primary)
+                    .size()
+                    .x;
+                let title_galley = layout_single_line_ellipsis(
+                    ui.painter(),
+                    full_title,
                     font_bold(15.0),
                     palette.text_primary,
+                    title_max_w,
                 );
                 let title_pos = egui::pos2(
                     hdr_rect.left() + 33.0,
                     hdr_rect.center().y - title_galley.size().y * 0.5,
                 );
                 let title_w = title_galley.size().x;
+                let title_rect = Rect::from_min_size(title_pos, title_galley.size());
                 ui.painter()
                     .galley(title_pos, title_galley, palette.text_primary);
+                if raw_title_w > title_max_w {
+                    ui.interact(
+                        title_rect,
+                        ui.make_persistent_id("sidebar_title_tip"),
+                        egui::Sense::hover(),
+                    )
+                    .on_hover_text(format!("{full_title} v{CURRENT_VERSION}"));
+                }
 
-                // Gear settings button on top-right of sidebar
-                let gear_rect = Rect::from_min_size(
-                    egui::pos2(hdr_rect.right() - 28.0, hdr_rect.center().y - 14.0),
-                    egui::vec2(28.0, 28.0),
+                let ver_label = format!("v{CURRENT_VERSION}");
+                let ver_galley = ui.painter().layout_no_wrap(
+                    ver_label,
+                    font_regular(10.5),
+                    palette.text_muted,
                 );
                 let ver_x = title_pos.x + title_w + 5.0;
-                if ver_x + 28.0 < gear_rect.left() {
-                    let ver_label = format!("v{CURRENT_VERSION}");
-                    let ver_galley = ui.painter().layout_no_wrap(
-                        ver_label,
-                        font_regular(10.5),
-                        palette.text_muted,
-                    );
+                if ver_x + ver_galley.size().x + 4.0 < gear_rect.left() {
                     ui.painter().galley(
                         egui::pos2(ver_x, hdr_rect.center().y - ver_galley.size().y * 0.5 + 1.5),
                         ver_galley,
@@ -2723,11 +3286,19 @@ impl TrixApp {
                         } else {
                             palette.text_muted
                         };
-                        ui.painter().text(
-                            apply_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            btn_label,
+                        let btn_g = layout_single_line_ellipsis(
+                            ui.painter(),
+                            &btn_label,
                             font_semibold(13.5),
+                            txt_color,
+                            (apply_rect.width() - 14.0).max(36.0),
+                        );
+                        ui.painter().galley(
+                            egui::pos2(
+                                apply_rect.center().x - btn_g.size().x * 0.5,
+                                apply_rect.center().y - btn_g.size().y * 0.5,
+                            ),
+                            btn_g,
                             txt_color,
                         );
 
@@ -2814,67 +3385,178 @@ impl TrixApp {
 
                     ui.add_space(10.0);
 
-                    // Left Info / Description Panel (never shifted by floating status toast!)
-                    let info_h = (ui.available_height() - 14.0).max(120.0);
+                    // Left Info / Description Panel (never pushes or resizes the sidebar!)
+                    let info_h = (ui.available_height() - 10.0).max(64.0);
                     egui::Frame::new()
                         .fill(palette.bg_canvas)
                         .stroke(Stroke::new(1.0_f32, palette.border_subtle))
                         .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(14))
+                        .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.set_min_height((info_h - 28.0).max(96.0));
+                            let inner_info_w = ui.available_width().max(96.0);
+                            let inner_info_h = (info_h - 24.0).max(44.0);
+                            ui.set_max_width(inner_info_w);
+                            ui.set_min_height(inner_info_h);
+                            ui.set_clip_rect(ui.max_rect());
                             egui::ScrollArea::vertical()
                                 .id_salt("sidebar_info_scroll")
-                                .max_height((info_h - 28.0).max(96.0))
+                                .max_width(inner_info_w)
+                                .max_height(inner_info_h)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
+                                    let scroll_body_w = ui.available_width().max(80.0);
+                                    ui.set_max_width(scroll_body_w);
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                                     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                        ui.set_max_width(scroll_body_w);
+                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                                 if is_disk && self.disk.lookup_state.is_some() {
                                     disk_analyzer_tab::render_sidebar_lookup_panel(
                                         self, ui, ctx, palette,
                                     );
                                 } else if let Some(ref info) = self.hovered_info {
-                                    ui.label(
-                                        RichText::new(&info.title)
-                                            .font(font_semibold(13.0))
-                                            .color(palette.text_primary),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&info.title)
+                                                .font(font_semibold(13.0))
+                                                .color(palette.text_primary),
+                                        )
+                                        .wrap(),
                                     );
                                     ui.add_space(6.0);
 
-                                    // Subtle risk tag line
-                                    let (dot_col, risk_text) = match info.risk {
-                                        RiskLevel::Safe => (
-                                            palette.success,
-                                            tr(lang, "Безопасно", "Safe"),
-                                        ),
-                                        RiskLevel::Caution => (
-                                            palette.warning,
-                                            tr(lang, "Требует внимания", "Caution"),
-                                        ),
-                                        RiskLevel::Danger => (
-                                            palette.danger,
-                                            tr(lang, "Высокий риск", "High risk"),
-                                        ),
-                                    };
-                                    ui.horizontal(|ui| {
-                                        let (d_rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(12.0, 12.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        icons::paint_risk_dot(ui.painter(), d_rect.center(), dot_col);
-                                        ui.label(
-                                            RichText::new(risk_text)
-                                                .font(font_semibold(11.5))
-                                                .color(dot_col),
-                                        );
-                                    });
+                                    // Independent risk badges when analyzing files (Stage 5)
+                                    if info.deletion_safety.is_some() || info.cyber_verdict.is_some()
+                                    {
+                                        if let Some(ds) = info.deletion_safety {
+                                            let ds_col = match ds {
+                                                crate::disk_analyzer::DeletionSafety::SafeToDelete => {
+                                                    palette.success
+                                                }
+                                                crate::disk_analyzer::DeletionSafety::Caution => {
+                                                    palette.warning
+                                                }
+                                                crate::disk_analyzer::DeletionSafety::NotRecommended => {
+                                                    palette.warning
+                                                }
+                                                crate::disk_analyzer::DeletionSafety::Blocked => {
+                                                    palette.danger
+                                                }
+                                            };
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                let (d_rect, _) = ui.allocate_exact_size(
+                                                    egui::vec2(12.0, 12.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                icons::paint_risk_dot(
+                                                    ui.painter(),
+                                                    d_rect.center(),
+                                                    ds_col,
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{}: {}",
+                                                            tr(lang, "Удаление", "Deletion"),
+                                                            ds.label(lang)
+                                                        ))
+                                                        .font(font_semibold(11.1))
+                                                        .color(ds_col),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                        }
+                                        if let Some(cv) = info.cyber_verdict {
+                                            let cv_col = match cv {
+                                                crate::disk_analyzer::CyberVerdict::KnownLegitimate => {
+                                                    palette.success
+                                                }
+                                                crate::disk_analyzer::CyberVerdict::NoThreatsFound => {
+                                                    palette.accent_hover
+                                                }
+                                                crate::disk_analyzer::CyberVerdict::InsufficientData => {
+                                                    palette.text_muted
+                                                }
+                                                crate::disk_analyzer::CyberVerdict::Suspicious => {
+                                                    palette.warning
+                                                }
+                                                crate::disk_analyzer::CyberVerdict::KnownThreat => {
+                                                    palette.danger
+                                                }
+                                            };
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                let (d_rect, _) = ui.allocate_exact_size(
+                                                    egui::vec2(12.0, 12.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                icons::paint_risk_dot(
+                                                    ui.painter(),
+                                                    d_rect.center(),
+                                                    cv_col,
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{}: {}",
+                                                            tr(lang, "Безопасность", "Security"),
+                                                            cv.label(lang)
+                                                        ))
+                                                        .font(font_semibold(11.1))
+                                                        .color(cv_col),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                        }
+                                    } else {
+                                        // Subtle single risk tag line for Cleanup / Uninstaller
+                                        let (dot_col, risk_text) = match info.risk {
+                                            RiskLevel::Safe => (
+                                                palette.success,
+                                                tr(lang, "Безопасно", "Safe"),
+                                            ),
+                                            RiskLevel::Caution => (
+                                                palette.warning,
+                                                tr(lang, "Требует внимания", "Caution"),
+                                            ),
+                                            RiskLevel::Danger => (
+                                                palette.danger,
+                                                tr(lang, "Высокий риск", "High risk"),
+                                            ),
+                                        };
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let (d_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(12.0, 12.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            icons::paint_risk_dot(
+                                                ui.painter(),
+                                                d_rect.center(),
+                                                dot_col,
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(risk_text)
+                                                        .font(font_semibold(11.5))
+                                                        .color(dot_col),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    }
 
                                     ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new(&info.description)
-                                            .font(font_regular(12.0))
-                                            .color(palette.text_secondary),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&info.description)
+                                                .font(font_regular(12.0))
+                                                .color(palette.text_secondary),
+                                        )
+                                        .wrap(),
                                     );
 
                                     if let Some(ref warn) = info.warning {
@@ -2884,19 +3566,30 @@ impl TrixApp {
                                             RiskLevel::Danger => palette.danger,
                                         };
                                         ui.add_space(8.0);
-                                        ui.label(
-                                            RichText::new(warn)
-                                                .font(font_regular(11.5))
-                                                .color(warn_col),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(warn)
+                                                    .font(font_regular(11.5))
+                                                    .color(warn_col),
+                                            )
+                                            .wrap(),
                                         );
                                     }
 
                                     if let Some(ref detail) = info.detail {
                                         ui.add_space(8.0);
-                                        ui.label(
-                                            RichText::new(detail)
-                                                .font(font_regular(11.0))
-                                                .color(palette.text_muted),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(detail)
+                                                    .font(font_regular(11.0))
+                                                    .color(palette.text_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    if is_disk && self.disk.lookup_state.is_none() {
+                                        disk_analyzer_tab::render_sidebar_local_inspect_section(
+                                            self, ui, ctx, palette,
                                         );
                                     }
                                 } else if let Some(ref p) = self.apply_progress {
@@ -2947,44 +3640,106 @@ impl TrixApp {
                                         self.disk.size_mode,
                                         self.config.disk_settings.size_unit,
                                         lang,
+                                        self.disk.active_local_inspect.as_ref(),
                                     );
-                                    ui.label(
-                                        RichText::new(&info.title)
-                                            .font(font_semibold(13.0))
-                                            .color(palette.text_primary),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&info.title)
+                                                .font(font_semibold(13.0))
+                                                .color(palette.text_primary),
+                                        )
+                                        .wrap(),
                                     );
                                     ui.add_space(6.0);
-                                    let (dot_col, risk_text) = match info.risk {
-                                        RiskLevel::Safe => (
-                                            palette.success,
-                                            tr(lang, "Безопасно", "Safe"),
-                                        ),
-                                        RiskLevel::Caution => (
-                                            palette.warning,
-                                            tr(lang, "Требует внимания", "Caution"),
-                                        ),
-                                        RiskLevel::Danger => (
-                                            palette.danger,
-                                            tr(lang, "Высокий риск", "High risk"),
-                                        ),
-                                    };
-                                    ui.horizontal(|ui| {
-                                        let (d_rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(12.0, 12.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        icons::paint_risk_dot(ui.painter(), d_rect.center(), dot_col);
-                                        ui.label(
-                                            RichText::new(risk_text)
-                                                .font(font_semibold(11.5))
-                                                .color(dot_col),
-                                        );
-                                    });
+                                    if let Some(ds) = info.deletion_safety {
+                                        let ds_col = match ds {
+                                            crate::disk_analyzer::DeletionSafety::SafeToDelete => {
+                                                palette.success
+                                            }
+                                            crate::disk_analyzer::DeletionSafety::Caution
+                                            | crate::disk_analyzer::DeletionSafety::NotRecommended => {
+                                                palette.warning
+                                            }
+                                            crate::disk_analyzer::DeletionSafety::Blocked => {
+                                                palette.danger
+                                            }
+                                        };
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let (d_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(12.0, 12.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            icons::paint_risk_dot(
+                                                ui.painter(),
+                                                d_rect.center(),
+                                                ds_col,
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{}: {}",
+                                                        tr(lang, "Удаление", "Deletion"),
+                                                        ds.label(lang)
+                                                    ))
+                                                    .font(font_semibold(11.1))
+                                                    .color(ds_col),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    }
+                                    if let Some(cv) = info.cyber_verdict {
+                                        let cv_col = match cv {
+                                            crate::disk_analyzer::CyberVerdict::KnownLegitimate => {
+                                                palette.success
+                                            }
+                                            crate::disk_analyzer::CyberVerdict::NoThreatsFound => {
+                                                palette.accent_hover
+                                            }
+                                            crate::disk_analyzer::CyberVerdict::InsufficientData => {
+                                                palette.text_muted
+                                            }
+                                            crate::disk_analyzer::CyberVerdict::Suspicious => {
+                                                palette.warning
+                                            }
+                                            crate::disk_analyzer::CyberVerdict::KnownThreat => {
+                                                palette.danger
+                                            }
+                                        };
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let (d_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(12.0, 12.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            icons::paint_risk_dot(
+                                                ui.painter(),
+                                                d_rect.center(),
+                                                cv_col,
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{}: {}",
+                                                        tr(lang, "Безопасность", "Security"),
+                                                        cv.label(lang)
+                                                    ))
+                                                    .font(font_semibold(11.1))
+                                                    .color(cv_col),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    }
                                     ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new(&info.description)
-                                            .font(font_regular(12.0))
-                                            .color(palette.text_secondary),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&info.description)
+                                                .font(font_regular(12.0))
+                                                .color(palette.text_secondary),
+                                        )
+                                        .wrap(),
                                     );
                                     if let Some(ref warn) = info.warning {
                                         let warn_col = match info.risk {
@@ -2993,20 +3748,29 @@ impl TrixApp {
                                             RiskLevel::Danger => palette.danger,
                                         };
                                         ui.add_space(8.0);
-                                        ui.label(
-                                            RichText::new(warn)
-                                                .font(font_regular(11.5))
-                                                .color(warn_col),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(warn)
+                                                    .font(font_regular(11.5))
+                                                    .color(warn_col),
+                                            )
+                                            .wrap(),
                                         );
                                     }
                                     if let Some(ref detail) = info.detail {
                                         ui.add_space(8.0);
-                                        ui.label(
-                                            RichText::new(detail)
-                                                .font(font_regular(11.0))
-                                                .color(palette.text_muted),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(detail)
+                                                    .font(font_regular(11.0))
+                                                    .color(palette.text_muted),
+                                            )
+                                            .wrap(),
                                         );
                                     }
+                                    disk_analyzer_tab::render_sidebar_local_inspect_section(
+                                        self, ui, ctx, palette,
+                                    );
                                 } else {
                                     ui.label(
                                         RichText::new(tr(lang, "Описание", "Details"))
@@ -3063,6 +3827,7 @@ impl TrixApp {
                         });
                 });
             });
+        self.last_sidebar_w = panel_resp.response.rect.width();
     }
 
     fn render_dependency_modal(&mut self, ctx: &egui::Context, palette: ThemePalette) {
@@ -3082,7 +3847,7 @@ impl TrixApp {
         let mut cancel = false;
 
         let screen = ctx.screen_rect();
-        let modal_w = (screen.width() - 48.0).clamp(280.0, 440.0);
+        let (modal_w, _) = fit_modal_size(screen, 440.0, 260.0, 280.0, 180.0);
 
         egui::Window::new(tr(lang, "Требуется зависимость", "Dependency Required"))
             .collapsible(false)
@@ -3152,124 +3917,350 @@ impl TrixApp {
                 }
             }
             self.pending_dependency_modal = None;
-            let check_set: HashSet<&'static str> = if let Some(id) = single_target {
-                let mut s = HashSet::new();
-                s.insert(id);
-                s
-            } else {
-                self.selected.clone()
-            };
-            let danger_items = self.danger_names_for_ids(&check_set);
-            if !danger_items.is_empty() {
-                self.pending_danger_modal = Some(DangerPrompt {
-                    names: danger_items,
-                    single_target,
-                });
-            } else {
-                self.start_apply_batch(single_target, ctx);
-            }
+            self.pending_cleanup_preview = Some(CleanupPreviewPrompt {
+                summary: self.build_preview_for_target(single_target),
+                single_target,
+            });
         } else if cancel {
             self.pending_dependency_modal = None;
         }
     }
 
-    fn render_danger_modal(&mut self, ctx: &egui::Context, palette: ThemePalette) {
-        let Some(prompt) = self.pending_danger_modal.as_ref() else {
+    fn render_cleanup_preview_modal(&mut self, ctx: &egui::Context, palette: ThemePalette) {
+        let Some(prompt) = self.pending_cleanup_preview.as_ref() else {
             return;
         };
         let lang = self.config.language;
-        let items = prompt.names.clone();
+        let summary = prompt.summary.clone();
         let single_target = prompt.single_target;
 
         let mut confirm = false;
         let mut cancel = false;
 
         let screen = ctx.screen_rect();
-        let modal_w = (screen.width() - 48.0).clamp(280.0, 460.0);
+        let (modal_w, win_h) = fit_modal_size(screen, 540.0, 620.0, 300.0, 240.0);
+        let max_body_h = (win_h - 165.0).max(120.0);
+        let stroke_c = if summary.has_danger {
+            palette.danger
+        } else {
+            palette.border
+        };
 
-        egui::Window::new(tr(
-            lang,
-            "Подтверждение опасных действий",
-            "Confirm High-Risk Actions",
-        ))
-        .collapsible(false)
-        .resizable(false)
-        .max_width(modal_w)
-        .constrain_to(screen.shrink(12.0))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .frame(
-            egui::Frame::new()
-                .fill(palette.bg_card)
-                .inner_margin(Margin::same(20))
-                .stroke(Stroke::new(1.2_f32, palette.danger))
-                .corner_radius(CornerRadius::same(12)),
-        )
-        .show(ctx, |ui| {
-            ui.set_max_width((modal_w - 40.0).max(240.0));
-            ui.label(
-                RichText::new(tr(
-                    lang,
-                    "Вы выбрали пункты с высоким риском (отмечены красным кружком). Эти изменения необратимы:",
-                    "You selected high-risk items (marked with a red dot). These actions cannot be undone:",
-                ))
-                .font(font_regular(13.0))
-                .color(palette.text_primary),
-            );
-            ui.add_space(10.0);
+        let title = if summary.has_danger {
+            tr(
+                lang,
+                "Подтверждение очистки (есть высокий риск)",
+                "Confirm Cleanup (High-Risk Items)",
+            )
+        } else {
+            tr(lang, "Сводка перед очисткой", "Cleanup Preview")
+        };
 
-            egui::Frame::new()
-                .fill(palette.bg_canvas)
-                .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    for name in &items {
-                        ui.label(
-                            RichText::new(format!("• {name}"))
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .max_width(modal_w)
+            .constrain_to(screen.shrink(12.0))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.bg_card)
+                    .inner_margin(Margin::same(18))
+                    .stroke(Stroke::new(1.2_f32, stroke_c))
+                    .corner_radius(CornerRadius::same(12)),
+            )
+            .show(ctx, |ui| {
+                let inner_w = (modal_w - 36.0).max(260.0);
+                ui.set_width(inner_w);
+
+                // Top summary stats row
+                egui::Frame::new()
+                    .fill(palette.bg_canvas)
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    tr(lang, "Категорий", "Categories"),
+                                    summary.total_categories
+                                ))
                                 .font(font_semibold(12.5))
-                                .color(palette.danger),
+                                .color(palette.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    tr(lang, "Объектов", "Objects"),
+                                    summary.total_objects
+                                ))
+                                .font(font_semibold(12.5))
+                                .color(palette.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: ~{}",
+                                    tr(lang, "Объём", "Est. size"),
+                                    format_bytes_lang(summary.estimated_bytes, lang)
+                                ))
+                                .font(font_semibold(12.5))
+                                .color(palette.accent_hover),
+                            );
+                        });
+                    });
+
+                ui.add_space(10.0);
+
+                let render_group =
+                    |ui: &mut egui::Ui, heading: &str, note: Option<&str>, grp: &CleanupGroupPreview| {
+                        if grp.categories == 0 {
+                            return;
+                        }
+                        egui::Frame::new()
+                            .fill(palette.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(11, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(heading)
+                                            .font(font_semibold(12.2))
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let badge = if grp.bytes > 0 {
+                                                format!(
+                                                    "{} • ~{}",
+                                                    grp.objects,
+                                                    format_bytes_lang(grp.bytes, lang)
+                                                )
+                                            } else {
+                                                format!("{}", grp.objects)
+                                            };
+                                            ui.label(
+                                                RichText::new(badge)
+                                                    .font(font_semibold(11.4))
+                                                    .color(palette.text_secondary),
+                                            );
+                                        },
+                                    );
+                                });
+                                if let Some(n) = note {
+                                    ui.label(
+                                        RichText::new(n)
+                                            .font(font_regular(11.0))
+                                            .color(palette.text_muted),
+                                    );
+                                }
+                                let shown: Vec<&str> =
+                                    grp.names.iter().take(6).map(String::as_str).collect();
+                                let mut list_s = shown.join(" · ");
+                                if grp.names.len() > 6 {
+                                    list_s.push_str(&format!(" … (+{})", grp.names.len() - 6));
+                                }
+                                ui.label(
+                                    RichText::new(list_s)
+                                        .font(font_regular(11.2))
+                                        .color(palette.text_secondary),
+                                );
+                            });
+                        ui.add_space(7.0);
+                    };
+
+                egui::ScrollArea::vertical()
+                    .id_salt("cleanup_preview_scroll")
+                    .max_height(max_body_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        render_group(
+                            ui,
+                            tr(lang, "Временные данные и кэши", "Temporary Files & Caches"),
+                            None,
+                            &summary.temp_and_cache,
                         );
+                        render_group(
+                            ui,
+                            tr(lang, "Системное обслуживание", "System Maintenance"),
+                            None,
+                            &summary.system_maintenance,
+                        );
+                        render_group(
+                            ui,
+                            tr(lang, "Действия с реестром", "Registry Actions"),
+                            Some(tr(
+                                lang,
+                                "Удаляет только устаревшие ссылки — это НЕ ускоряет работу Windows.",
+                                "Removes outdated links only — this does NOT speed up Windows.",
+                            )),
+                            &summary.registry,
+                        );
+
+                        // Backup & irreversibility block
+                        egui::Frame::new()
+                            .fill(palette.bg_canvas)
+                            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(11, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(tr(
+                                        lang,
+                                        "Резервная копия и обратимость",
+                                        "Backup & Reversibility",
+                                    ))
+                                    .font(font_semibold(12.0))
+                                    .color(palette.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(&summary.backup_status_text)
+                                        .font(font_regular(11.2))
+                                        .color(if summary.has_registry_items {
+                                            palette.accent_hover
+                                        } else {
+                                            palette.text_secondary
+                                        }),
+                                );
+                                if !summary.irreversible_names.is_empty() {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(match lang {
+                                            Language::Ru => format!(
+                                                "Необратимых категорий: {} (файлы удаляются напрямую, минуя Корзину).",
+                                                summary.irreversible_names.len()
+                                            ),
+                                            Language::En => format!(
+                                                "Irreversible categories: {} (files are deleted directly, bypassing Recycle Bin).",
+                                                summary.irreversible_names.len()
+                                            ),
+                                        })
+                                        .font(font_regular(11.2))
+                                        .color(palette.warning),
+                                    );
+                                }
+                            });
+
+                        if !summary.consequences.is_empty() {
+                            ui.add_space(7.0);
+                            egui::Frame::new()
+                                .fill(palette.bg_canvas)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if summary.has_danger {
+                                        palette.danger
+                                    } else {
+                                        palette.warning
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(11, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(tr(
+                                            lang,
+                                            "Возможные последствия",
+                                            "Possible Consequences",
+                                        ))
+                                        .font(font_semibold(12.0))
+                                        .color(if summary.has_danger {
+                                            palette.danger
+                                        } else {
+                                            palette.warning
+                                        }),
+                                    );
+                                    for (risk, line) in summary.consequences.iter().take(6) {
+                                        let col = if *risk == RiskLevel::Danger {
+                                            palette.danger
+                                        } else {
+                                            palette.warning
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("• {line}"))
+                                                .font(font_regular(11.0))
+                                                .color(col),
+                                        );
+                                    }
+                                    if summary.consequences.len() > 6 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "… (+{})",
+                                                summary.consequences.len() - 6
+                                            ))
+                                            .font(font_regular(10.8))
+                                            .color(palette.text_muted),
+                                        );
+                                    }
+                                });
+                        }
+                    });
+
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    let btn_label = if summary.has_danger {
+                        tr(lang, "Подтвердить и применить", "Confirm & Apply")
+                    } else {
+                        tr(lang, "Применить", "Apply")
+                    };
+                    let btn_fill = if summary.has_danger {
+                        palette.danger
+                    } else {
+                        palette.accent
+                    };
+                    let btn_fg = if summary.has_danger {
+                        Color32::WHITE
+                    } else {
+                        palette.accent_fg()
+                    };
+                    let go_btn = egui::Button::new(
+                        RichText::new(btn_label).font(font_semibold(13.0)).color(btn_fg),
+                    )
+                    .fill(btn_fill)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(7));
+                    let btn_w = if summary.has_danger {
+                        188.0_f32.min((modal_w - 48.0).max(120.0))
+                    } else {
+                        124.0
+                    };
+                    if ui
+                        .add_sized([btn_w, 32.0], go_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [96.0, 32.0],
+                            egui::Button::new(
+                                RichText::new(tr(lang, "Отмена", "Cancel"))
+                                    .font(font_regular(13.0)),
+                            ),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        cancel = true;
                     }
                 });
-
-            ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let danger_btn = egui::Button::new(
-                    RichText::new(tr(lang, "Всё равно применить", "Apply Anyway"))
-                        .font(font_semibold(13.0))
-                        .color(Color32::WHITE),
-                )
-                .fill(palette.danger)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(7));
-                if ui
-                    .add_sized([166.0, 32.0], danger_btn)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    confirm = true;
-                }
-                if ui
-                    .add_sized(
-                        [96.0, 32.0],
-                        egui::Button::new(
-                            RichText::new(tr(lang, "Отмена", "Cancel")).font(font_regular(13.0)),
-                        ),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    cancel = true;
-                }
             });
-        });
 
         if confirm {
-            self.pending_danger_modal = None;
+            self.pending_cleanup_preview = None;
             self.start_apply_batch(single_target, ctx);
         } else if cancel {
-            self.pending_danger_modal = None;
+            self.pending_cleanup_preview = None;
         }
     }
 
@@ -3282,7 +4273,7 @@ impl TrixApp {
         let mut exit_now = false;
 
         let screen = ctx.screen_rect();
-        let modal_w = (screen.width() - 48.0).clamp(280.0, 440.0);
+        let (modal_w, _) = fit_modal_size(screen, 440.0, 260.0, 280.0, 180.0);
 
         egui::Window::new(tr(lang, "Идёт применение", "Operation in Progress"))
             .collapsible(false)
@@ -3427,8 +4418,7 @@ impl TrixApp {
         };
 
         let screen = ctx.screen_rect();
-        let win_w = (screen.width() - 56.0).clamp(340.0, 900.0);
-        let win_h = (screen.height() - 56.0).clamp(260.0, 580.0);
+        let (win_w, win_h) = fit_modal_size(screen, 900.0, 580.0, 300.0, 240.0);
 
         let mut is_open = true;
         let mut close_clicked = false;
@@ -3470,64 +4460,81 @@ impl TrixApp {
                     .map(|r| r.bytes)
                     .sum();
 
-                ui.horizontal(|ui| {
-                    let count_text = if is_loading {
-                        tr(lang, "Сканирование списка...", "Loading items...").to_string()
-                    } else if active_bytes > 0 {
-                        let size_s = format_bytes_lang(active_bytes, lang);
-                        match lang {
-                            Language::Ru => {
-                                format!("К очистке: {active_count} из {} ({size_s})", rows.len())
-                            }
-                            Language::En => {
-                                format!("To clean: {active_count} of {} ({size_s})", rows.len())
+                let count_text = if is_loading {
+                    tr(lang, "Сканирование списка...", "Loading items...").to_string()
+                } else if active_bytes > 0 {
+                    let size_s = format_bytes_lang(active_bytes, lang);
+                    match lang {
+                        Language::Ru => {
+                            format!("К очистке: {active_count} из {} ({size_s})", rows.len())
+                        }
+                        Language::En => {
+                            format!("To clean: {active_count} of {} ({size_s})", rows.len())
+                        }
+                    }
+                } else {
+                    match lang {
+                        Language::Ru => format!("Элементов: {active_count} из {}", rows.len()),
+                        Language::En => format!("Items: {active_count} of {}", rows.len()),
+                    }
+                };
+                let inner_insp_w = (win_w - 32.0).max(240.0);
+                let mut draw_toggle_btns = |ui: &mut egui::Ui| {
+                    if ui
+                        .add(egui::Button::new(
+                            RichText::new(tr(lang, "Выбрать все", "Check all"))
+                                .font(font_regular(12.0)),
+                        ))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        for r in &rows {
+                            if r.toggleable {
+                                excluded_set.remove(&r.key);
                             }
                         }
-                    } else {
-                        match lang {
-                            Language::Ru => format!("Элементов: {active_count} из {}", rows.len()),
-                            Language::En => format!("Items: {active_count} of {}", rows.len()),
+                    }
+                    if ui
+                        .add(egui::Button::new(
+                            RichText::new(tr(lang, "Снять все", "Uncheck all"))
+                                .font(font_regular(12.0)),
+                        ))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        for r in &rows {
+                            if r.toggleable {
+                                excluded_set.insert(r.key.clone());
+                            }
                         }
-                    };
+                    }
+                };
+                if inner_insp_w < 560.0 {
                     ui.label(
                         RichText::new(count_text)
                             .font(font_semibold(12.5))
                             .color(palette.text_secondary),
                     );
-
                     if toggleable_count > 0 && !is_loading {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(egui::Button::new(
-                                    RichText::new(tr(lang, "Снять все", "Uncheck all"))
-                                        .font(font_regular(12.0)),
-                                ))
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                for r in &rows {
-                                    if r.toggleable {
-                                        excluded_set.insert(r.key.clone());
-                                    }
-                                }
-                            }
-                            if ui
-                                .add(egui::Button::new(
-                                    RichText::new(tr(lang, "Выбрать все", "Check all"))
-                                        .font(font_regular(12.0)),
-                                ))
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                for r in &rows {
-                                    if r.toggleable {
-                                        excluded_set.remove(&r.key);
-                                    }
-                                }
-                            }
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            draw_toggle_btns(ui);
                         });
                     }
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(count_text)
+                                .font(font_semibold(12.5))
+                                .color(palette.text_secondary),
+                        );
+                        if toggleable_count > 0 && !is_loading {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                draw_toggle_btns(ui);
+                            });
+                        }
+                    });
+                }
 
                 ui.add_space(8.0);
                 ui.add_sized(
@@ -4158,12 +5165,18 @@ impl TrixApp {
         let mut confirm = false;
         let mut cancel = false;
 
+        let screen = ctx.screen_rect();
+        let (modal_w, max_h) = fit_modal_size(screen, 440.0, 380.0, 280.0, 200.0);
+        let list_max_h = (max_h - 170.0).max(72.0);
+        let inner_w = (modal_w - 36.0).max(220.0);
+
         egui::Window::new(tr(lang, "Подтверждение удаления", "Confirm uninstall"))
             .id(egui::Id::new("confirm_uninstall_modal"))
             .collapsible(false)
             .resizable(false)
+            .max_width(modal_w)
+            .constrain_to(screen.shrink(12.0))
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .fixed_size([430.0, 0.0])
             .frame(
                 egui::Frame::new()
                     .fill(palette.bg_card)
@@ -4172,6 +5185,7 @@ impl TrixApp {
                     .inner_margin(Margin::same(18)),
             )
             .show(ctx, |ui| {
+                ui.set_max_width(inner_w);
                 let mode_desc = if self.uninstall_force_mode {
                     tr(
                         lang,
@@ -4212,20 +5226,35 @@ impl TrixApp {
                     .color(palette.text_primary),
                 );
                 ui.add_space(6.0);
-                for app in targets.iter().take(6) {
-                    ui.label(
-                        RichText::new(format!("• {}", app.name))
-                            .font(font_regular(12.2))
-                            .color(palette.text_secondary),
-                    );
-                }
-                if targets.len() > 6 {
-                    ui.label(
-                        RichText::new(format!("… +{}", targets.len() - 6))
-                            .font(font_regular(11.5))
-                            .color(palette.text_muted),
-                    );
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("uninstall_confirm_list")
+                    .max_height(list_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for app in targets.iter().take(24) {
+                            let line = format!("• {}", app.name);
+                            let g = layout_single_line_ellipsis(
+                                ui.painter(),
+                                &line,
+                                font_regular(12.2),
+                                palette.text_secondary,
+                                inner_w - 8.0,
+                            );
+                            let (r, resp) = ui.allocate_exact_size(
+                                egui::vec2(g.size().x, g.size().y.max(16.0)),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().galley(r.min, g, palette.text_secondary);
+                            resp.on_hover_text(&app.name);
+                        }
+                        if targets.len() > 24 {
+                            ui.label(
+                                RichText::new(format!("… +{}", targets.len() - 24))
+                                    .font(font_regular(11.5))
+                                    .color(palette.text_muted),
+                            );
+                        }
+                    });
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(mode_desc)
@@ -4299,7 +5328,7 @@ impl TrixApp {
         };
         let lang = self.config.language;
         let screen = ctx.screen_rect();
-        let modal_w = (screen.width() - 48.0).clamp(320.0, 468.0);
+        let (modal_w, _) = fit_modal_size(screen, 468.0, 320.0, 280.0, 200.0);
 
         let mut action_delete = false;
         let mut action_inspect = false;
@@ -4476,6 +5505,10 @@ impl TrixApp {
 
 impl eframe::App for TrixApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.startup_confirmed {
+            self.startup_confirmed = true;
+            crate::updater::confirm_update_healthy();
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.is_applying && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending_exit_modal = true;
@@ -4483,6 +5516,7 @@ impl eframe::App for TrixApp {
 
         self.drain_events(ctx);
 
+        self.disk.scan_perf_profile = self.config.disk_settings.scan_perf_profile;
         if let Some((ok, msg)) = self.disk.poll(
             self.config.language,
             self.config.disk_settings.map_color_scheme,
@@ -4534,6 +5568,7 @@ impl eframe::App for TrixApp {
                 if let Some(t) = target {
                     self.active_category = TweakCategory::DiskAnalyzer;
                     self.disk.refresh_volumes(self.config.language);
+                    self.disk.scan_perf_profile = self.config.disk_settings.scan_perf_profile;
                     self.disk.start_scan(
                         t,
                         self.config.language,
@@ -4547,6 +5582,16 @@ impl eframe::App for TrixApp {
         if (ctx.zoom_factor() - self.config.ui_scale).abs() > 0.001 {
             ctx.set_zoom_factor(self.config.ui_scale);
         }
+        let cur_ppp = ctx.pixels_per_point();
+        if self.last_pixels_per_point > 0.0 && (cur_ppp - self.last_pixels_per_point).abs() > 0.01 {
+            self.disk.last_render_key = None;
+            self.disk.target_menu_open = false;
+            self.disk.disk_settings_menu_open = false;
+            self.disk.loupe_menu_open = false;
+            self.disk.context_menu = None;
+            ctx.request_repaint();
+        }
+        self.last_pixels_per_point = cur_ppp;
 
         let palette = self.config.theme.palette_with_accent(self.config.accent);
         let visual_key = (self.config.theme, self.config.accent);
@@ -4558,12 +5603,14 @@ impl eframe::App for TrixApp {
         self.render_sidebar(ctx, palette);
 
         let mut next_hovered: Option<HoverInfo> = None;
+        let screen = ctx.screen_rect();
+        let metrics = compute_responsive_metrics(screen.width(), screen.height());
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(palette.bg_canvas)
-                    .inner_margin(Margin::symmetric(28, 22)),
+                    .inner_margin(Margin::symmetric(metrics.content_pad_x, metrics.content_pad_y)),
             )
             .show(ctx, |ui| match self.active_category {
                 TweakCategory::Cleanup => {
@@ -4577,19 +5624,79 @@ impl eframe::App for TrixApp {
                 }
             });
 
+        // Custom right-edge drag handle for the sidebar (immune to egui SidePanel auto-grow feedback loops!)
+        let any_modal_or_popup = self.show_settings
+            || self.show_cleanup_dbs_modal
+            || self.pending_cleanup_preview.is_some()
+            || self.pending_dependency_modal.is_some()
+            || self.pending_uninstall_confirm.is_some()
+            || self.pending_post_uninstall_traces.is_some()
+            || self.pending_exit_modal
+            || self.inspect_registry_id.is_some()
+            || self.traces_modal.is_some()
+            || self.disk.multi_select_modal_open
+            || self.disk.snapshots_modal_open
+            || self.disk.duplicates_modal_open
+            || self.disk.pending_delete.is_some()
+            || self.disk.smart_modal.is_some()
+            || self.disk.kb_import_modal_open
+            || self.disk.target_menu_open
+            || self.disk.disk_settings_menu_open
+            || self.disk.loupe_menu_open
+            || self.disk.context_menu.is_some();
+        if !any_modal_or_popup {
+            let min_sidebar_w = 185.0_f32.min(metrics.sidebar_w);
+            let max_sidebar_w = (screen.width() * 0.42)
+                .max(240.0)
+                .min((screen.width() - 320.0).max(min_sidebar_w));
+            let split_x = self.last_sidebar_w;
+            let split_h = screen.height().max(1.0);
+            let area_resp = egui::Area::new(egui::Id::new("sidebar_custom_splitter"))
+                .order(egui::Order::Middle)
+                .fixed_pos(egui::pos2(split_x - 3.5, screen.top()))
+                .show(ctx, |ui| {
+                    let (r, resp) = ui.allocate_exact_size(
+                        egui::vec2(7.0, split_h),
+                        egui::Sense::click_and_drag(),
+                    );
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                    if resp.hovered() || resp.dragged() {
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(r.center().x, r.top()),
+                                egui::pos2(r.center().x, r.bottom()),
+                            ],
+                            Stroke::new(2.0_f32, palette.accent),
+                        );
+                    }
+                    if resp.dragged() {
+                        let base_w = self.user_sidebar_width.unwrap_or(metrics.sidebar_w);
+                        let next_w = (base_w + resp.drag_delta().x)
+                            .clamp(min_sidebar_w, max_sidebar_w);
+                        self.user_sidebar_width = Some(next_w);
+                        ctx.request_repaint();
+                    } else if resp.double_clicked() {
+                        self.user_sidebar_width = None;
+                        ctx.request_repaint();
+                    }
+                });
+            let _ = area_resp;
+        }
+
         if self.hovered_info != next_hovered {
             self.hovered_info = next_hovered;
             ctx.request_repaint();
         }
 
         settings_modal::render(self, ctx, palette);
+        cleanup_tab::render_databases_modal(self, ctx, palette);
         disk_analyzer_tab::render_modals(self, ctx, palette);
         self.render_registry_inspector_modal(ctx, palette);
         uninstaller_tab::render_traces_modal(self, ctx, palette);
         self.render_uninstall_confirm_modal(ctx, palette);
         self.render_post_uninstall_traces_modal(ctx, palette);
         self.render_dependency_modal(ctx, palette);
-        self.render_danger_modal(ctx, palette);
+        self.render_cleanup_preview_modal(ctx, palette);
         self.render_exit_modal(ctx, palette);
         self.render_status_toast(ctx, palette);
 
@@ -4598,12 +5705,15 @@ impl eframe::App for TrixApp {
             || self.is_scanning
             || self.is_loading_apps
             || !self.traces_loading_ids.is_empty()
+            || !self.cleanup_db_busy.is_empty()
+            || !self.cleanup_db_checking.is_empty()
             || self.disk.is_rendering_map
             || self.disk.is_sunburst_animating()
             || self.disk.snap_io_busy
             || self.disk.dup_deleting
             || self.disk.file_op_busy
             || self.disk.is_smart_busy()
+            || self.disk.is_local_inspect_busy()
             || self.disk.lookup_state.as_ref().is_some_and(|s| s.is_running)
         {
             ctx.request_repaint();
@@ -4719,5 +5829,194 @@ mod tests {
         let (ok_fail, msg_fail) = format_uninstall_batch_summary(Language::Ru, &failed);
         assert!(!ok_fail);
         assert!(msg_fail.contains("Ошибок: 1"));
+    }
+
+    #[test]
+    fn builds_transparent_cleanup_preview_with_groups_and_irreversible_info() {
+        let mut meta_cache = HashMap::new();
+        meta_cache.insert(
+            "temp_a",
+            TweakMetadata {
+                id: "temp_a",
+                name: "Временные файлы",
+                name_en: "Temp Files",
+                category: TweakCategory::Cleanup,
+                section: CleanupSection::System,
+                risk: RiskLevel::Safe,
+                description: "",
+                description_en: "",
+                warning: None,
+                warning_en: None,
+                requires: &[],
+                conflicts_with: &[],
+                folder_path: None,
+                safe_for_select_all: true,
+                recommended_preset: CleanupPreset::Safe,
+                hide_when_unavailable: false,
+                reversible: false,
+            },
+        );
+        meta_cache.insert(
+            "cleanup_windows_update",
+            TweakMetadata {
+                id: "cleanup_windows_update",
+                name: "Обновления Windows",
+                name_en: "Windows Update Cache",
+                category: TweakCategory::Cleanup,
+                section: CleanupSection::System,
+                risk: RiskLevel::Safe,
+                description: "",
+                description_en: "",
+                warning: None,
+                warning_en: None,
+                requires: &[],
+                conflicts_with: &[],
+                folder_path: None,
+                safe_for_select_all: true,
+                recommended_preset: CleanupPreset::Safe,
+                hide_when_unavailable: false,
+                reversible: false,
+            },
+        );
+        meta_cache.insert(
+            "reg_invalid_paths_user",
+            TweakMetadata {
+                id: "reg_invalid_paths_user",
+                name: "Неверные пути (HKCU)",
+                name_en: "Invalid Paths (HKCU)",
+                category: TweakCategory::Cleanup,
+                section: CleanupSection::Registry,
+                risk: RiskLevel::Caution,
+                description: "",
+                description_en: "",
+                warning: Some("Удаляет ссылки HKCU."),
+                warning_en: Some("Removes HKCU refs."),
+                requires: &[],
+                conflicts_with: &[],
+                folder_path: None,
+                safe_for_select_all: false,
+                recommended_preset: CleanupPreset::Standard,
+                hide_when_unavailable: false,
+                reversible: true,
+            },
+        );
+
+        let mut statuses = HashMap::new();
+        statuses.insert(
+            "temp_a",
+            TweakStatus::Cleanable {
+                bytes: 2000,
+                files: 5,
+            },
+        );
+        statuses.insert(
+            "cleanup_windows_update",
+            TweakStatus::Cleanable {
+                bytes: 5000,
+                files: 2,
+            },
+        );
+        statuses.insert(
+            "reg_invalid_paths_user",
+            TweakStatus::RegistryCleanable {
+                bytes: 128,
+                count: 4,
+                samples: Vec::new(),
+            },
+        );
+
+        let ids = ["temp_a", "cleanup_windows_update", "reg_invalid_paths_user"];
+        let summary = build_cleanup_preview(
+            Language::Ru,
+            &ids,
+            &meta_cache,
+            &statuses,
+            &HashMap::new(),
+            &HashSet::new(),
+            &[],
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            &['C'],
+            crate::storage::StorageBackend::EmbeddedExeStream,
+        );
+
+        assert_eq!(summary.total_categories, 4); // 3 tweaks + 1 drive
+        assert_eq!(summary.total_objects, 12); // 5 + 2 + 4 + 1
+        assert_eq!(summary.estimated_bytes, 7128);
+        assert_eq!(summary.temp_and_cache.categories, 1);
+        assert_eq!(summary.system_maintenance.categories, 2);
+        assert_eq!(summary.registry.categories, 1);
+        assert_eq!(summary.registry.objects, 4);
+        assert_eq!(summary.irreversible_names.len(), 2);
+        assert!(summary.has_registry_items);
+        assert!(!summary.has_danger);
+        assert_eq!(summary.consequences.len(), 1);
+    }
+
+    #[test]
+    fn responsive_layout_holds_across_full_resolution_dpi_and_scale_matrix() {
+        let resolutions = [
+            (1024.0_f32, 768.0_f32),
+            (1280.0, 720.0),
+            (1366.0, 768.0),
+            (1600.0, 900.0),
+            (1920.0, 1080.0),
+            (2560.0, 1440.0),
+            (3840.0, 2160.0),
+        ];
+        let win_dpis = [1.0_f32, 1.25, 1.5, 1.75, 2.0];
+        let ui_scales = [0.85_f32, 1.0, 1.25, 1.40];
+
+        for (rw, rh) in resolutions {
+            for dpi in win_dpis {
+                for ui_scale in ui_scales {
+                    let eff_scale = dpi * ui_scale;
+                    let vw = (rw / eff_scale).max(320.0);
+                    let vh = (rh / eff_scale).max(240.0);
+                    let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(vw, vh));
+                    let m = compute_responsive_metrics(vw, vh);
+
+                    assert!(m.sidebar_w >= 174.0 && m.sidebar_w < vw);
+                    let content_w = (vw - m.sidebar_w - (m.content_pad_x as f32) * 2.0).max(160.0);
+
+                    // Modals must strictly stay within viewport margins.
+                    for (pw, ph, mnw, mnh) in [
+                        (472.0, 620.0, 290.0, 220.0),
+                        (900.0, 580.0, 300.0, 240.0),
+                        (920.0, 620.0, 300.0, 260.0),
+                        (540.0, 620.0, 300.0, 240.0),
+                    ] {
+                        let (mw, mh) = fit_modal_size(screen, pw, ph, mnw, mnh);
+                        assert!(mw <= (vw - 24.0).max(240.0) + 0.01);
+                        assert!(mh <= (vh - 24.0).max(180.0) + 0.01);
+                    }
+
+                    // Uninstaller columns never overflow table width.
+                    let table_w = content_w - 20.0;
+                    let uc = uninstaller_tab::compute_uninstaller_columns(table_w);
+                    let sum = uc.chk_w + uc.name_w + uc.pub_w + uc.type_w + uc.size_w + uc.date_w + uc.act_w;
+                    if table_w >= 240.0 {
+                        assert!(
+                            sum <= table_w + 0.5,
+                            "{rw}x{rh}@{dpi}*{ui_scale}: uninstaller cols {sum} > {table_w}"
+                        );
+                    }
+                    assert!(uc.name_w >= 60.0);
+                    assert!(uc.size_w >= 54.0);
+
+                    // Disk Analyzer split auto-hides secondary table cleanly when narrow.
+                    let (shown, tw, ew) =
+                        disk_analyzer_tab::compute_disk_split_widths(table_w, true, 0.50);
+                    if table_w < 540.0 {
+                        assert!(!shown);
+                        assert_eq!(ew, 0.0);
+                    } else if shown {
+                        assert!(tw + 8.0 + ew <= table_w + 0.5);
+                        assert!(tw >= 220.0 && ew >= 120.0);
+                    }
+                }
+            }
+        }
     }
 }

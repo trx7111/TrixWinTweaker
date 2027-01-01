@@ -51,7 +51,7 @@ fn load_raw_deferred() -> Vec<DeferredLeftover> {
 }
 
 fn write_raw_deferred(items: &[DeferredLeftover]) -> Result<(), String> {
-    crate::storage::save_deferred_leftovers(items.to_vec())
+    crate::storage::save_deferred_leftovers(items.to_vec()).map(|_| ())
 }
 
 #[cfg(target_os = "windows")]
